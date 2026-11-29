@@ -205,8 +205,11 @@ def repages_due(states: Iterable[BreachState], acks: Sequence[BreachAck], last_s
                 now_ms: int, escalate_after_ms: int,
                 held: Callable[[BreachState], bool] | None = None,
                 details: Mapping[StateKey, str] | None = None) -> list[OutboxRow]:
-    """Re-page **every** active rule state (FLAG included: info severity, so email only) every
-    escalate_after_ms unless acknowledged (oversee-rules.md §10, §2 "capped states ... re-page").
+    """Re-page every active rule state passed in (FLAG included: info severity, so email only) every
+    escalate_after_ms unless acknowledged (oversee-rules.md §10, §2 "capped states ... re-page"). The RiskSweep
+    leaves some states out before calling: a per-day FLAG that only reports a missing adapter transfer / P&L source
+    (`sweep._adapter_capability_day_flag`, oversee-rules.md §10 accepted deviation, owner request 2026-11-30), a
+    closed-market `stale_mark`, a suppressed adapter's input FLAGs and every state of a flat account.
 
     The cadence runs from the episode's last delivery (`notification_dedupe`); an episode whose alert was never
     delivered (held back by the AlertInhibitor, or written by an earlier leader whose relay never sent it) runs
@@ -374,11 +377,13 @@ class NotificationDispatcher:
         self._staged_details = dict(details)
 
     async def queue_repages(self, states: Iterable[BreachState], acks: Sequence[BreachAck], now_ms: int) -> int:
-        """Queue the re-pages due (`repages_due`: every active state, FLAG included). One row per episode per
-        cadence at most: a row the sender has not recorded in `notification_dedupe` yet (still pending, or
+        """Queue the re-pages due (`repages_due`: every active state passed in, FLAG included). One row per episode
+        per cadence at most: a row the sender has not recorded in `notification_dedupe` yet (still pending, or
         suppressed by a sender whose own cadence is longer, or just alerted: `mark_alerted`) is not queued again
         on every pass. A state whose re-page is held back is simply not passed in (the RiskSweep filters the
-        stale / FENCE states of a suppressed adapter, and every state of a flat account: `sweep._flat_account`).
+        stale / FENCE states of a suppressed adapter, every state of a flat account: `sweep._flat_account`, and a
+        per-day FLAG that only reports a missing adapter transfer / P&L source: `sweep._adapter_capability_day_flag`,
+        owner request 2026-11-30).
         The details staged by `stage_repage_details` (this pass's UNKNOWN details per state key, shown only for
         `stop_kind_inconsistent`, `repages_due`) are taken here, before the first await. The signature stays the
         plain three-argument one, which the runtime's liveness wrapper (`src/runtime/session.py`) overrides."""

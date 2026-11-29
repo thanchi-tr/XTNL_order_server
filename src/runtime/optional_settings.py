@@ -19,10 +19,12 @@ ingestion or Oversee. It combines
   (`check_tick_symbols`): a symbol the loaded map lacks is dropped and paged by name, an adapter whose map is not
   loaded yet keeps its symbols.
 
-The ARM channels (`XTNL_ARM_` email and push, design §B14: both required before the ARM starts) are checked by
-`arm_channel_problems`; a missing channel, or an ntfy push without `XTNL_ARM_PUSH_TOKEN` (design PR4: "ntfy with a
-token, or Pushover"), leaves the ARM idle with one page, the market-data layer still runs.
-Problems name the variable only, never its value.
+The ARM channels (`XTNL_ARM_` email and push, design §B14 as changed 2026-11-30: the email channel is required
+before the ARM starts, push is optional) are checked by `arm_channel_problems`; a missing email channel leaves the ARM
+idle with one page, the market-data layer still runs. `arm_channels_in_use` names the channels the ARM sends on for
+the term: `arm_email`, plus `arm_push` only when it is configured and, for ntfy, has `XTNL_ARM_PUSH_TOKEN` (design PR4:
+"ntfy with a token, or Pushover"; a token-less topic is anyone's to read, so it is never used and the ARM runs on email
+alone, `arm_push_unused_reason`). Problems name the variable only, never its value.
 """
 from __future__ import annotations
 
@@ -154,20 +156,54 @@ def resolved_environ(secrets: SecretsSource | None, environ: Mapping[str, str]) 
     return secrets.resolve_cached(environ)
 
 
+ARM_EMAIL_CHANNEL: Final = "arm_email"
+ARM_PUSH_CHANNEL: Final = "arm_push"
+
+
 def arm_channel_problems(environ: Mapping[str, str]) -> list[str]:
-    """Both ARM channels must be configured (design §B14, PR4) before the ARM starts: the missing ones by name."""
+    """The ARM email channel must be configured before the ARM starts (design §B14 as changed 2026-11-30: email is
+    required, push optional): the problem by name, or none."""
     from src.notifications.settings import ARM_PREFIX, NotificationSettings
 
     ch = NotificationSettings.from_env(environ, prefix=ARM_PREFIX)
-    problems: list[str] = []
     if not ch.email_enabled:
-        problems.append("ARM email channel (XTNL_ARM_ email settings) is not configured")
-    if not ch.push_enabled:
-        problems.append("ARM push channel (XTNL_ARM_ push settings) is not configured")
-    elif ch.push is not None and ch.push.provider == "ntfy" and not ch.push.token:
-        # design PR4: the ARM's push is "ntfy with a token, or Pushover" (a token-less topic is anyone's to read)
-        problems.append("ARM push channel: ntfy needs XTNL_ARM_PUSH_TOKEN (design PR4)")
-    return problems
+        return ["ARM email channel (XTNL_ARM_ email settings) is not configured"]
+    return []
+
+
+def arm_push_unused_reason(environ: Mapping[str, str]) -> str | None:
+    """Why the ARM will not send on `arm_push` this term, or None when it will: not configured, or an ntfy push
+    without `XTNL_ARM_PUSH_TOKEN` (design PR4: "ntfy with a token, or Pushover"; a token-less topic is anyone's to
+    read). Names the variable only, never its value."""
+    from src.notifications.settings import ARM_PREFIX, NotificationSettings, ntfy_without_token
+
+    ch = NotificationSettings.from_env(environ, prefix=ARM_PREFIX)
+    if ch.push is None:
+        return "ARM push channel (XTNL_ARM_ push settings) is not configured"
+    if ntfy_without_token(ch.push):
+        return "ARM push channel: ntfy without XTNL_ARM_PUSH_TOKEN is not used (design PR4)"
+    return None
+
+
+def arm_push_misconfigured(environ: Mapping[str, str]) -> bool:
+    """A push is set up for the ARM but cannot be used: a token-less ntfy (PR4) or a bad push setting (any push note
+    but "provider not set"). No push settings at all is the intended email-only setup (D8), not a misconfiguration."""
+    from src.notifications.settings import ARM_PREFIX, NotificationSettings, ntfy_without_token
+
+    ch = NotificationSettings.from_env(environ, prefix=ARM_PREFIX)
+    if ntfy_without_token(ch.push):
+        return True
+    return ch.push is None and any(i.startswith("mobile push disabled") and "PUSH_PROVIDER is not set" not in i
+                                   for i in ch.issues)
+
+
+def arm_channels_in_use(environ: Mapping[str, str]) -> tuple[str, ...]:
+    """The ARM channels this term sends on (design §B14): `arm_email` (required, `arm_channel_problems`), plus
+    `arm_push` when `arm_push_unused_reason` is None. Fixed for the term: every ARM writer routes to these only and
+    the ARM relay drops any other channel from a row."""
+    if arm_push_unused_reason(environ) is None:
+        return (ARM_EMAIL_CHANNEL, ARM_PUSH_CHANNEL)
+    return (ARM_EMAIL_CHANNEL,)
 
 
 def parse_optional_settings(environ: Mapping[str, str], flags: OptionalFlags,

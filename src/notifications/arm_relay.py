@@ -36,8 +36,11 @@ Per tick (`tick()`, every `interval_s` from `run(stop, stamp)`):
    and proposed stop; never favour R or favour / risk) and travels on the in-memory `OutboxRow.html` only; the
    immediate ping gets none (the email channel classifies it as a critical ping).
 8. **Per-channel delivery:** each of the row's remaining channels (`arm_email`, `arm_push`) is tried on its own; a
-   failed channel backs off min(60, 2^n) s; a channel that is not configured is retried at the cap (both channels
-   are required before the ARM starts, §B14, so this only bridges a credential gap). A row with channels left is
+   failed channel backs off min(60, 2^n) s. `in_use` is the term's channels in use (design §B14 as changed
+   2026-11-30: `arm_email` is required before the ARM starts, `arm_push` optional): a row's channel outside it is
+   dropped from the row, never retried or sent (a token-less ntfy topic is never used, PR4), and a row left with no
+   channel that no channel ever accepted is finished `undeliverable`; a channel in use that is not configured right
+   now is retried at the cap (this only bridges a credential gap). A row with channels left is
    rescheduled (`name:n` encoded, always passing the 0016 CHECK); `delivered_at_ms` records the first acceptance.
    Five consecutive failures of one channel page "ARM channel failing" once per down episode.
 9. **Finish:** when every channel accepted, the row is finished `delivered = true` and its body replaced with the
@@ -55,7 +58,7 @@ import asyncio
 import logging
 import time
 from decimal import Decimal
-from collections.abc import Awaitable, Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Final, Literal, Protocol
 
@@ -70,7 +73,7 @@ from src.notifications.email_html import FooterSource
 from src.notifications.email_html_arm import render_arm_html
 from src.notifications.email_theme import PipUnit, pip_unit_from
 from src.notifications.errors import ChannelError, safe_error
-from src.notifications.factory import ARM_CHANNEL_NAMES, ChannelSet
+from src.notifications.factory import ARM_CHANNEL_NAMES, ARM_PUSH, ChannelSet
 from src.notifications.relay import AUTH_FAST_POLL_MS, ChannelSource
 from src.oversee.notify import Channel, OutboxRow
 from src.riskmgr.notices import POST, NoticeMeta, supersedes
@@ -277,6 +280,7 @@ class ArmTickResult:
     render_fallbacks: int = 0
     lease_lost: bool = False
     row_errors: int = 0      # rows whose processing raised (logged by class name; the batch went on)
+    undeliverable: int = 0   # rows naming no channel in use this term (§B14), finished undelivered
 
 
 @dataclass
@@ -291,10 +295,12 @@ class _Tally:
     render_fallbacks: int = 0
     lease_lost: bool = False
     row_errors: int = 0
+    undeliverable: int = 0
 
     def freeze(self) -> ArmTickResult:
         return ArmTickResult(self.due, self.delivered, self.partial, self.expired, self.superseded, self.suppressed,
-                             self.bad_body, self.render_fallbacks, self.lease_lost, self.row_errors)
+                             self.bad_body, self.render_fallbacks, self.lease_lost, self.row_errors,
+                             self.undeliverable)
 
 
 @dataclass
@@ -304,8 +310,14 @@ class _Pass:
     errors: list[str] = field(default_factory=list)
     tried: set[str] = field(default_factory=set)
     unconfigured: set[str] = field(default_factory=set)
+    dropped: set[str] = field(default_factory=set)
     attempted: bool = False
     accepted: bool = False
+
+
+def _is_push_issue(issue: str) -> bool:
+    """A channel-settings note about the push channel (`mobile push disabled: ...`, the PR4 token note)."""
+    return issue.startswith("mobile push") or issue.startswith("ARM push channel")
 
 
 def _backend_of(ch: Channel) -> str:
@@ -354,8 +366,13 @@ class ArmRelay:
                  drain_notices: Callable[[], bool] = lambda: False, channel_source: ChannelSource | None = None,
                  page: PageFn | None = None, render_settings: RenderSettings | None = None,
                  footer: FooterSource | None = None, email_theme: str = "classic",
-                 point_sizes: PointSizeSource | None = None, point_size_timeout_s: float = 2.0) -> None:
+                 point_sizes: PointSizeSource | None = None, point_size_timeout_s: float = 2.0,
+                 in_use: Collection[str] | None = None) -> None:
         self._store = store
+        # design §B14 (2026-11-30): the term's channels in use; None means every ARM channel
+        self._in_use: frozenset[str] = frozenset(ARM_CHANNEL_NAMES if in_use is None else in_use)
+        if not self._in_use or not self._in_use <= set(ARM_CHANNEL_NAMES):
+            raise ValueError(f"in_use must be a non-empty subset of {ARM_CHANNEL_NAMES}")
         self._footer = footer
         # The HTML part's look (XTNL_EMAIL_THEME) and, for the xtnl theme, the instruments' point sizes read at send
         # time so an ADJUST item's levels show pips from the entry (never the size itself; a failed read only drops
@@ -397,7 +414,8 @@ class ArmRelay:
                 raise ValueError(f"duplicate ARM channel {ch.name!r}")
             if ch.name not in ARM_CHANNEL_NAMES:
                 raise ValueError(f"the ARM relay sends on {ARM_CHANNEL_NAMES} only, not {ch.name!r}")
-            new[ch.name] = ch
+            if ch.name in self._in_use:       # a channel not in use this term is never installed or sent on
+                new[ch.name] = ch
         old = self._status
         status: dict[str, ArmChannelStatus] = {}
         for name, ch in new.items():
@@ -407,8 +425,10 @@ class ArmRelay:
                 fresh, delivered=prev.delivered, failed=prev.failed, last_ok_ms=prev.last_ok_ms,
                 last_failure_ms=prev.last_failure_ms, last_error=prev.last_error)
         for name in disabled:
-            if name not in status:
+            if name not in status and name in self._in_use:
                 status[name] = ArmChannelStatus(name, "none", "disabled")
+        if ARM_PUSH not in self._in_use:      # email only this term (D8): the push settings' notes are not warnings
+            issues = tuple(i for i in issues if not _is_push_issue(i))
         self._channels, self._status, self._issues = new, status, tuple(issues)
         self._failing_paged &= set(new)
 
@@ -665,6 +685,9 @@ class ArmRelay:
         return fallback
 
     async def _try(self, name: str, out: OutboxRow, now: int, p: _Pass, t: _Tally) -> None:
+        if name not in self._in_use:          # not in use this term (§B14): dropped from the row, never retried
+            p.dropped.add(name)
+            return
         if name not in self._channels:
             p.remaining.append(name)
             p.unconfigured.add(name)
@@ -701,6 +724,14 @@ class ArmRelay:
         for name in row.channels:
             await self._try(name, out, now, p, t)
         if not p.remaining:
+            if not p.accepted and row.delivered_at_ms is None:
+                # every channel was dropped (not in use this term) and none ever accepted it
+                if await self._store.finish(row, now, delivered=False, status="undeliverable",
+                                            error="no channel in use", attempted=p.attempted):
+                    log.warning("arm-relay: outbox row %d names no channel in use (%s); finished undelivered",
+                                row.outbox_id, ", ".join(sorted(p.dropped)))
+                    t.undeliverable += 1
+                return
             if await self._store.finish(row, now, delivered=True, status="sent", error=None, attempted=p.attempted):
                 t.delivered += 1
             return

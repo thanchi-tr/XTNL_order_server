@@ -19,7 +19,13 @@ from src.notifications.factory import ARM_CHANNEL_NAMES, ChannelSet
 from src.notifications.rotation import RotatingChannels
 from src.runtime.optional import OptionalBootstrapRunner, OptionalDeps
 from src.runtime.optional_plan import default_arm_channels, default_config_source, production_plan
-from src.runtime.optional_settings import MD_ENABLED_VAR, OptionalFlags, arm_channel_problems, resolved_environ
+from src.runtime.optional_settings import (
+    MD_ENABLED_VAR,
+    OptionalFlags,
+    arm_channel_problems,
+    arm_channels_in_use,
+    resolved_environ,
+)
 from src.runtime.wiring import EngineHooks, build_engine
 from src.secrets.source import EnvSecrets
 from tests.runtime.fakes import FakeClock as EtcdClock
@@ -91,10 +97,13 @@ def test_env_source_keeps_the_fixed_channel_set() -> None:
 
 def test_channel_problems_read_the_secret_laid_over_the_environment() -> None:
     source = CountingSource(dict(SECRET))
-    assert any("XTNL_ARM_PUSH_TOKEN" in p for p in arm_channel_problems(ARM_PLAIN))     # the raw environment
+    # the raw environment: the ntfy push has no token, so the ARM runs on email alone (design section B14, PR4)
+    assert arm_channel_problems(ARM_PLAIN) == [] and arm_channels_in_use(ARM_PLAIN) == ("arm_email",)
+    assert arm_channels_in_use(resolved_environ(source, ARM_PLAIN)) == ("arm_email", "arm_push")
     assert arm_channel_problems(resolved_environ(source, ARM_PLAIN)) == []
     d = OptionalDeps(environ=ARM_PLAIN, repo_root=Path("."), spool_dir=Path("."), secrets=source)
     assert arm_channel_problems(d.resolved_environ()) == []
+    assert arm_channels_in_use(d.resolved_environ()) == ("arm_email", "arm_push")
     plain = OptionalDeps(environ=ARM_PLAIN, repo_root=Path("."), spool_dir=Path("."))
     assert plain.resolved_environ() is ARM_PLAIN                  # no source: the environment as is
 

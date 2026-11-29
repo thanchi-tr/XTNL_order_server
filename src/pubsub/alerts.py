@@ -60,6 +60,11 @@ class PageThrottle:
             return True
         return False
 
+    def due(self, key: str) -> bool:
+        """True when a page for `key` now would not be held back (none yet, or the interval has passed)."""
+        last = self._last.get(key)
+        return last is None or self._clock_ms() - last >= self._interval_ms
+
 
 class Episodes:
     """Once-per-episode pages: `active(key, ...)` pages the first time a condition holds, `clear(key)`

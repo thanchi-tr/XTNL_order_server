@@ -1,5 +1,6 @@
-"""Live review 2026-11-25: `slow_pass` pages on every full pass longer than the interval, latched until a fast pass
-(oversee-rules.md §2), and full passes are scheduled and timed on the monotonic clock."""
+"""Live review 2026-11-25: `slow_pass` pages on every full pass longer than the interval, latched until full passes
+have stayed fast for escalate_after_ms (oversee-rules.md §2, accepted deviation 2026-11-30), and full passes are
+scheduled and timed on the monotonic clock."""
 from __future__ import annotations
 
 import asyncio
@@ -62,12 +63,55 @@ def test_a_pass_exactly_at_the_interval_does_not_page() -> None:
     assert slow_pages(pages) == []
 
 
-def test_slow_pass_page_is_latched_until_a_fast_pass() -> None:
+HOLD = OverseeConfig().sweep.escalate_after_ms
+
+
+def test_slow_pass_page_is_latched_until_fast_passes_last_the_hold() -> None:
+    """Owner request 2026-11-30 (oversee-rules.md §2 accepted deviation): one fast pass no longer re-arms the
+    page; full passes must stay fast for escalate_after_ms (release hysteresis)."""
     sweep, pages = make()
     feed(sweep, [(1100, 1100), (2200, 1100), (3300, 1100)])
     assert len(slow_pages(pages)) == 1
-    feed(sweep, [(3400, 30), (4600, 1200)])          # a fast pass re-arms it
-    assert len(slow_pages(pages)) == 2
+    feed(sweep, [(3400, 30), (4600, 1200)])          # one fast pass: still the same episode
+    assert len(slow_pages(pages)) == 1
+    feed(sweep, [(4700, 30), (4700 + HOLD - 1, 30), (4700 + HOLD + 1100, 1100)])   # fast 1 ms short of the hold
+    assert len(slow_pages(pages)) == 1
+    feed(sweep, [(10_000 + HOLD, 30), (10_000 + 2 * HOLD, 30), (10_000 + 2 * HOLD + 1100, 1100)])
+    assert len(slow_pages(pages)) == 2               # fast for the whole hold, then slow: a new episode
+
+
+def test_the_first_slow_pass_pages_at_once() -> None:
+    sweep, pages = make()
+    feed(sweep, [(1000, 30), (2000, 30), (3200, 1200)])
+    (page,) = slow_pages(pages)
+    assert page.detail == "1200 ms" and page.severity == "high"
+    sweep2, pages2 = make()
+    feed(sweep2, [(1500, 1500)])                     # the very first full pass
+    assert len(slow_pages(pages2)) == 1
+
+
+def test_flapping_slow_and_fast_passes_within_the_hold_send_one_page() -> None:
+    """Seen live 2026-11-23..29: host stalls flapped slow / fast and sent 20 pages in 2 min."""
+    sweep, pages = make()
+    end = 0
+    for i in range(120):                             # 2 min of alternating 1.5 s and 30 ms passes
+        dur = 1500 if i % 2 == 0 else 30
+        end += dur
+        feed(sweep, [(end, dur)])
+    assert len(slow_pages(pages)) == 1
+
+
+def test_the_fast_spell_is_timed_on_the_monotonic_clock_not_the_wall_clock() -> None:
+    """Review fix: the wall clock steps back and then forward five holds during a 100 ms monotonic fast spell; a
+    wall-timed fast spell would release the latch and page again, the monotonic one does not."""
+    wall = Wall()
+    sweep, pages = make(wall=wall)
+    feed(sweep, [(1100, 1100)])                      # page latched at wall T0
+    wall.t = T0 - 5 * HOLD                           # the wall steps back ...
+    feed(sweep, [(1200, 30)])
+    wall.t = T0 - 1                                  # ... then forward five holds; only 100 ms monotonic
+    feed(sweep, [(1300, 30), (2400, 1100)])
+    assert len(slow_pages(pages)) == 1               # no release: the fast spell is monotonic, not wall
 
 
 def test_a_lasting_condition_re_pages_every_escalate_after_ms() -> None:

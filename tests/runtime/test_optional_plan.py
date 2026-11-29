@@ -314,6 +314,25 @@ async def arm_runner(tmp_path: Path, redis: Any, md_redis: Any, pools: Any, page
     return OptionalBootstrapRunner(s, deps(tmp_path, md_redis, {**MD_ENV, **ARM_CHANNELS}, arm_pool=pools))
 
 
+async def test_an_email_only_term_wires_its_channels_into_the_relay_the_notices_and_both_ping_stores(
+        tmp_path: Path, redis: Any, md_redis: Any) -> None:
+    """Design D8 (2026-11-30, review fix): the term's channels in use reach every ARM writer and the relay."""
+    pages = Pages()
+    s = make_session(tmp_path, redis, flags=OptionalFlags(md_enabled=True, arm_enabled=True), pages=pages)
+    email_only = {k: v for k, v in ARM_CHANNELS.items() if "PUSH" not in k}
+    runner = OptionalBootstrapRunner(s, deps(tmp_path, md_redis, {**MD_ENV, **email_only}, arm_pool=HangPools()))
+    async with running(runner):
+        await until(lambda: runner.arm_started)
+        graph = runtime_of(runner).graph
+        assert graph is not None and graph.notices is not None
+        assert graph.arm.channels_in_use == ("arm_email",)
+        assert graph.relay._in_use == frozenset({"arm_email"})  # noqa: SLF001
+        assert graph.notices._in_use == frozenset({"arm_email"})  # noqa: SLF001
+        stores = graph.failed._stores  # noqa: SLF001
+        assert stores.arm._ping_channels == ("arm_email",)  # noqa: SLF001
+        assert stores.engine._ping_channels == ("arm_email",)  # noqa: SLF001
+
+
 async def test_arm_plan_binds_the_budget_and_reports_failed(tmp_path: Path, redis: Any, md_redis: Any) -> None:
     pages = Pages()
     runner = await arm_runner(tmp_path, redis, md_redis, HangPools(), pages)

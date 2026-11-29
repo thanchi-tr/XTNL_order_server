@@ -177,6 +177,20 @@ def _quiet_day_flag(t: Transition, before: Mapping[StateKey, BreachState]) -> bo
     return max(was, t.level) <= Level.FLAG
 
 
+ADAPTER_CAPABILITY_DAY_FLAGS: Final = frozenset({"transfers_unverified", "pnl_unverified"})
+
+
+def _adapter_capability_day_flag(s: BreachState) -> bool:
+    """A per-day account state (`max_daily_loss`, subject `account_day`) at FLAG or below whose reason only says the
+    adapter has no transfer / P&L source (`transfers_unverified`, `pnl_unverified`, `MaxDailyLossRule._flags`). It
+    cannot clear before the day roll (StoneX has no transfer source), so it is not re-paged: its activation and its
+    `day_end` resolve still alert (oversee-rules.md §10 accepted deviation, owner request 2026-11-30: too much
+    rubbish email). Any other FLAG reason (`unexplained_balance_delta` takes over the reason whenever present) and
+    every SOFT / HARD state re-page as before."""
+    return (s.subject_type == ACCOUNT_DAY and s.level <= Level.FLAG
+            and s.reason in ADAPTER_CAPABILITY_DAY_FLAGS)
+
+
 def _closed_market_stale_mark(s: BreachState, evals: Mapping[StateKey, Evaluation], snap: AccountSnapshot) -> bool:
     """A `stale_mark` state whose flagged symbols are **all** closed or in their roll break (SM10 session not OPEN)
     in this pass: price staleness the calendar explains. operations.md §10 "While CLOSED or in ROLLOVER, only price
@@ -507,6 +521,7 @@ class RiskSweep:
         self._quarantine_released: set[str] = set()   # accounts whose sweep_quarantine row is known released
         self._inhibitor = inhibitor
         self._mono = monotonic
+        self._slow_fast_since: int | None = None   # monotonic ms: first fast full pass since the last slow one
 
     # -- ruleset -------------------------------------------------------------------------------
     def install_ruleset(self, ruleset: InstallableRuleset) -> None:
@@ -847,10 +862,12 @@ class RiskSweep:
     async def _after_success(self, acct: str, snap: AccountSnapshot, evals: Mapping[StateKey, Evaluation],
                              result: PassResult, now: int, *, alerted: Sequence[EpisodeKey] = (),
                              why: Why | None = None) -> None:
-        """Cash-flow request, then the re-pages due (every active state, FLAG included, oversee-rules.md §10).
-        `alerted`: the episodes whose alert this pass wrote. `why`: the adapter's dependent alerts are held back
-        now (AlertInhibitor), so the input FLAG states (stale / FENCE) are not re-paged either. A `stale_mark` state
-        whose symbols are all closed / in their roll break is not re-paged (`_closed_market_stale_mark`), a flat
+        """Cash-flow request, then the re-pages due (every active state, FLAG included, oversee-rules.md §10, except
+        those filtered here). `alerted`: the episodes whose alert this pass wrote. `why`: the adapter's dependent
+        alerts are held back now (AlertInhibitor), so the input FLAG states (stale / FENCE) are not re-paged either.
+        A per-day FLAG that only reports a missing adapter transfer / P&L source (`transfers_unverified`,
+        `pnl_unverified`) is never re-paged (`_adapter_capability_day_flag`, owner request 2026-11-30). A `stale_mark`
+        state whose symbols are all closed / in their roll break is not re-paged (`_closed_market_stale_mark`), a flat
         account re-pages nothing, and a flat-looking account whose image may be missing something waits up to
         FLAT_UNSURE_MAX_MS (`_flat_view`)."""
         wants = any(isinstance(ev.outcome, Result) and ev.outcome.wants_cash_flows for ev in evals.values())
@@ -860,7 +877,8 @@ class RiskSweep:
             held = _flat_view(snap, result.states.values()).repages_held(now, self._term_start(now))
             states = [s for s in result.states.values()
                       if not held and (why is None or not _input_flag_state(s))
-                      and not _closed_market_stale_mark(s, evals, snap)]
+                      and not _closed_market_stale_mark(s, evals, snap)
+                      and not _adapter_capability_day_flag(s)]
             self._dispatcher.mark_alerted(alerted, now)
             # oversee-rules.md §6: a stop_kind_inconsistent re-page names only the inconsistent child ids, like its
             # transition alert. This pass's ids only (never stored, never in the reason or the dedupe key).
@@ -1128,10 +1146,18 @@ class RiskSweep:
                 self._check_pass_time(ended - started, ended)
 
     def _check_pass_time(self, elapsed_ms: int, ended_ms: int) -> None:
-        """A full pass slower than the interval pages, latched until a full pass is fast again (§2). `elapsed_ms`
-        is the pass's duration on the monotonic clock (so a wall-clock step neither fakes nor hides one) and
-        `ended_ms` its monotonic end; the page is stamped with wall time."""
+        """A full pass slower than the interval pages at once (high), latched: it repeats every escalate_after_ms
+        while slow passes go on, and the episode ends only once full passes have stayed fast for escalate_after_ms
+        (release hysteresis, §2; accepted deviation, owner request 2026-11-30: too much rubbish email), so host
+        stalls that flap slow / fast send one page, not a burst. `elapsed_ms` is the pass's duration on the monotonic
+        clock (so a wall-clock step neither fakes nor hides one) and `ended_ms` its monotonic end, which also times
+        the fast spell (`_slow_fast_since`, never compared with the wall-clock latch stamp); the page is stamped
+        with wall time."""
         if elapsed_ms > self._cfg.sweep.interval_ms:
+            self._slow_fast_since = None
             self._latched_page(Page("high", "slow_pass", None, f"{elapsed_ms} ms", self._clock()))
-        else:
+            return
+        if self._slow_fast_since is None:
+            self._slow_fast_since = ended_ms
+        if ended_ms - self._slow_fast_since >= self._cfg.sweep.escalate_after_ms:
             self._unlatch("slow_pass", None)

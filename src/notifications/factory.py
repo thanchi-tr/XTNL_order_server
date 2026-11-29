@@ -14,12 +14,13 @@ import httpx
 from src.notifications.email_html import FooterSource
 from src.notifications.mail import SesTransport, SmtpFactory, SmtpTransport, default_smtp_factory
 from src.notifications.push import NtfyTransport, PushoverTransport
-from src.notifications.settings import NotificationSettings, SesSettings
+from src.notifications.settings import NotificationSettings, SesSettings, ntfy_without_token
 from src.oversee.notify import EMAIL, MOBILE_PUSH, AlertTransport, Channel, EmailChannel, MobilePushChannel
 
 ARM_EMAIL: Final = "arm_email"
 ARM_PUSH: Final = "arm_push"
 ARM_CHANNEL_NAMES: Final = (ARM_EMAIL, ARM_PUSH)
+ARM_NTFY_TOKEN_ISSUE: Final = "ARM push channel: ntfy without XTNL_ARM_PUSH_TOKEN is not used (design PR4)"
 OVERSEE_CHANNEL_NAMES: Final = (EMAIL, MOBILE_PUSH)
 
 
@@ -54,14 +55,18 @@ def build_channels(settings: NotificationSettings, client: httpx.AsyncClient, *,
     else:
         channels.append(EmailChannel(name=email_name, transport=email))
     push: AlertTransport | None = None
-    if settings.push is not None:
+    issues = tuple(settings.issues)
+    if names == ARM_CHANNEL_NAMES and ntfy_without_token(settings.push):
+        # design PR4 / D8: the ARM never sends on a token-less ntfy topic, at term start or after a rotation
+        issues += (ARM_NTFY_TOKEN_ISSUE,)
+    elif settings.push is not None:
         push = (PushoverTransport(settings.push, client) if settings.push.provider == "pushover"
                 else NtfyTransport(settings.push, client))
     if push is None:
         disabled.append(push_name)
     else:
         channels.append(MobilePushChannel(name=push_name, transport=push))
-    return ChannelSet(tuple(channels), tuple(disabled), settings.issues, settings.email_theme)
+    return ChannelSet(tuple(channels), tuple(disabled), issues, settings.email_theme)
 
 
 def build_arm_channels(settings: NotificationSettings, client: httpx.AsyncClient, *,

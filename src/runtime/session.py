@@ -1654,6 +1654,13 @@ class EngineSession:
                            max_stamp_age_s=max(60.0, 4 * self._t.operator_poll_s)))
 
     def flag(self, code: str, detail: str) -> None:
+        if code == "partial_session":
+            # The sweep's catch-up pass already writes the committed HIGH sod_partial_session outbox row keyed
+            # (account, trading_day) (oversee-rules.md §2 Day roll; IMPLEMENTATION_PLAN K13), so paging here too sent
+            # two HIGH alerts per partial start (owner request 2026-11-30: too much rubbish email). The FLAG is still
+            # raised (operations.md §4 LEADER_INIT step 4); it is logged, not paged.
+            log.warning("LEADER_INIT flag partial_session: %s; alerted by the sod_partial_session outbox row", detail)
+            return
         self.page("high", f"flag:{code}", detail)
 
     def email_footer(self) -> tuple[str, str | None]:

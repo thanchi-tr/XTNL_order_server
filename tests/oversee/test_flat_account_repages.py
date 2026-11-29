@@ -279,12 +279,23 @@ async def test_the_day_roll_flag_alerts_still_go_out_with_a_position_open() -> N
 
 
 async def test_a_held_day_flag_repages_once_exposure_returns() -> None:
+    env = unverified_day(account=account("101000"))                 # FLAG unexplained_balance_delta
+    with_dispatcher(env)
+    await env.every(T0, T0 + 2_000)
+    assert day_rows(env) == [] and day_state(env).reason == "unexplained_balance_delta"
+    await env.at(T0 + 1_000 + ESC, orders=(order("O"),))                             # a working order again
+    assert repages(env, DAY) == ["info"]
+
+
+async def test_a_held_transfers_unverified_day_flag_is_not_repaged_when_exposure_returns() -> None:
+    """Owner request 2026-11-30 (oversee-rules.md §10): a per-day FLAG that only reports a missing adapter
+    transfer / P&L source is never re-paged, exposed or not (`_adapter_capability_day_flag`)."""
     env = unverified_day()
     with_dispatcher(env)
     await env.every(T0, T0 + 2_000)
-    assert day_rows(env) == []
-    await env.at(T0 + 1_000 + ESC, orders=(order("O"),))                             # a working order again
-    assert repages(env, DAY) == ["info"]
+    assert day_state(env).reason == "transfers_unverified"
+    await env.at(T0 + 1_000 + ESC, orders=(order("O"),))
+    assert repages(env, DAY) == []
 
 
 async def test_a_hard_day_resolved_at_the_roll_still_alerts_while_flat() -> None:

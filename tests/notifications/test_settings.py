@@ -162,3 +162,32 @@ def test_rotating_arm_channels_keep_the_arm_names() -> None:
     env["XTNL_ARM_SMTP_PASSWORD"] = "rotated-" + SECRET
     cs = rc.poll()
     assert cs is not None and [c.name for c in cs.channels] == ["arm_email", "arm_push"]
+
+
+# ---------------------------------------------------------------------------------------------------- design PR4 / D8
+NTFY_NO_TOKEN = {"XTNL_PUSH_PROVIDER": "ntfy", "XTNL_PUSH_URL": "https://ntfy.example.test/topic-x"}
+
+
+def test_the_arm_never_builds_a_token_less_ntfy_push_and_oversee_still_may() -> None:
+    """Design PR4 / D8 (review fix 2026-11-30): a token-less ntfy topic is never an ARM channel, at term start or after
+    a rotation; Oversee's own push may still be one. The issue names the variable only."""
+    arm = build_arm_channels(NotificationSettings.from_env(as_arm({**SMTP_ENV, **NTFY_NO_TOKEN}), prefix=ARM_PREFIX),
+                             httpx.AsyncClient())
+    assert [c.name for c in arm.channels] == ["arm_email"] and arm.disabled == ("arm_push",)
+    assert any("XTNL_ARM_PUSH_TOKEN" in i for i in arm.issues)
+    assert not any("ntfy.example.test" in i or "topic-x" in i for i in arm.issues)
+    oversee = build_channels(NotificationSettings.from_env({**SMTP_ENV, **NTFY_NO_TOKEN}), httpx.AsyncClient())
+    assert [c.name for c in oversee.channels] == ["email", "mobile_push"]
+    tokened = build_arm_channels(NotificationSettings.from_env(
+        as_arm({**SMTP_ENV, **NTFY_NO_TOKEN, "XTNL_PUSH_TOKEN": "tk-" + SECRET}), prefix=ARM_PREFIX), httpx.AsyncClient())
+    assert [c.name for c in tokened.channels] == ["arm_email", "arm_push"]
+
+
+def test_a_rotation_that_drops_the_arm_push_token_takes_the_push_out() -> None:
+    env = as_arm({**SMTP_ENV, **NTFY_NO_TOKEN, "XTNL_PUSH_TOKEN": "tk-" + SECRET})
+    rc = RotatingChannels(lambda: NotificationSettings.from_env(env, prefix=ARM_PREFIX), httpx.AsyncClient(),
+                          names=ARM_CHANNEL_NAMES)
+    assert [c.name for c in rc.current.channels] == ["arm_email", "arm_push"]
+    del env["XTNL_ARM_PUSH_TOKEN"]
+    cs = rc.poll()
+    assert cs is not None and [c.name for c in cs.channels] == ["arm_email"] and cs.disabled == ("arm_push",)

@@ -89,7 +89,8 @@ class ArmOutboxEmulator(PgEmulator):
         if not self._fenced(a):
             return 0
         created, title, body = a[1:4]
-        self.add_outbox_row(kind="arm", channels=["arm_email", "arm_push"], created=created, severity="CRITICAL",
+        channels = list(a[4])                  # $5: the term's ARM channels in use (design D8 / section B14)
+        self.add_outbox_row(kind="arm", channels=channels, created=created, severity="CRITICAL",
                             title=title, body=body)
         return 1
 

@@ -334,11 +334,13 @@ async def test_stale_price_pages_per_open_symbol_and_is_muted_while_closed(tmp_p
     env.orch.check_liveness("mock")
     assert [t for _, t, _ in pages] == ["stale price: mock:EURUSD", "stale price: mock:GBPUSD"]
     assert pages[1][2] == "no tick yet"
-    env.item("prices", price("EURUSD"))                           # a tick re-arms the episode
+    env.item("prices", price("EURUSD"))                           # a tick re-arms the episode ...
     env.orch.check_liveness("mock")
     clock.ms += 31_000
     env.orch.check_liveness("mock")
-    assert [t for _, t, _ in pages].count("stale price: mock:EURUSD") == 2
+    # ... but the per-symbol 15 min re-page floor holds the new episode's page (owner request 2026-11-30;
+    # tests/pubsub/test_stale_price_repage.py covers the cadence)
+    assert [t for _, t, _ in pages].count("stale price: mock:EURUSD") == 1
 
 
 # ===================================================================== FX crosses

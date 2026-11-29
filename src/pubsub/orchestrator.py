@@ -24,7 +24,9 @@ Optional ports (None = skipped):
   (adapter, reason) for every row parked as a violation (`future_timestamp`, `illegal_transition`,
   `schema_invalid`, `checksum`, `missing_client_order_id`; dto-contracts.md §2, §4, §5); a page when a
   `conn:` key has been absent > 60 s while STREAMING and the market is OPEN; a stale-price page per subscribed
-  symbol without a tick for `stale_price_ms` unless the calendar mutes it; a page after repeated failures of
+  symbol without a tick for `stale_price_ms` unless the calendar mutes it (re-paged at most once per (adapter,
+  symbol) per `stale_price_repage_ms`, 15 min, with the suppressed count carried; a page the floor held back goes
+  out once it passes while the outage lasts); a page after repeated failures of
   the flat-account REST poll.
 * `market_open(adapter_id)`: SM10, the adapter's market is OPEN and not in BROKER_MAINTENANCE (conn-key
   absence alerts only fire then). None = always open.
@@ -223,6 +225,11 @@ DEFAULT_CREDENTIAL_GENERATION = "default"
 CONN_KEY_TTL_MS = 30_000            # conn:{adapter}:{stream} PEXPIRE (src/cache RedisStreamHealth)
 CONN_ABSENT_ALERT_MS = 60_000       # page when a conn: key is absent longer than this while STREAMING + OPEN
 STALE_PRICE_MS = 30_000             # a subscribed symbol without a tick for this long pages (unless muted)
+#: Re-page floor per (adapter, symbol) for the stale-price page: a sparse but alive feed opens and clears the
+#: episode on every tick gap, so a new episode pages at most once per this interval, and the next page carries
+#: the count suppressed in between (oversee-rules.md §10 per-episode cadence, `escalate_after_ms` default;
+#: owner request 2026-11-30: too much rubbish email).
+STALE_PRICE_REPAGE_MS = 900_000
 ACCOUNT_POLL_MS = 60_000            # flat-account REST fetch_account_snapshot() period
 ACCOUNT_POLL_PAGE_AFTER = 3         # consecutive failed polls before the account path is paged
 OPEN_RESYNC_MIN_MS = 30_000         # market-open REST-only RESYNCING at open + 30 s ...
@@ -616,7 +623,8 @@ class IngestionOrchestrator:
                  pager: Pager | None = None,
                  market_open: Callable[[str], bool] | None = None,
                  price_staleness_suppressed: Callable[[str, str], bool] | None = None,
-                 stale_price_ms: int = STALE_PRICE_MS, conn_absent_alert_ms: int = CONN_ABSENT_ALERT_MS,
+                 stale_price_ms: int = STALE_PRICE_MS, stale_price_repage_ms: int = STALE_PRICE_REPAGE_MS,
+                 conn_absent_alert_ms: int = CONN_ABSENT_ALERT_MS,
                  account_poll_ms: int = ACCOUNT_POLL_MS, account_poll_timeout_s: float = 10.0,
                  open_resync_jitter: Callable[[], float] = random.random,
                  transfer_sources: Mapping[str, bool] | None = None,
@@ -666,6 +674,13 @@ class IngestionOrchestrator:
         self._clean_spread = clean_spread
         self._clean_mid_ms = clean_mid_ms
         self._episodes = Episodes(pager)
+        # Stale-price episodes keep the once-per-episode semantics, but each episode's page goes through a
+        # per-(adapter, symbol) throttle, so a flapping sparse feed cannot re-page on every tick gap.
+        self._stale_pages = PageThrottle(pager, clock_ms, stale_price_repage_ms)
+        self._stale_episodes = Episodes(self._stale_page)
+        # titles whose open episode's page the floor held back: retried once the floor has passed, so an outage
+        # that starts inside the floor still pages (at most one floor late), once
+        self._stale_held: set[str] = set()
         self._runtimes: dict[str, AdapterRuntime] = {}
         self._account_owner: dict[str, str] = {}
         self._cash_flow_requested_ms: dict[str, int] = {}
@@ -2640,7 +2655,10 @@ class IngestionOrchestrator:
           market is OPEN (adapter-isolation.md §5 Liveness);
         * a stale-price page per subscribed symbol with no tick for `stale_price_ms`, unless the calendar
           mutes price staleness for it (CLOSED / ROLLOVER / PRE_OPEN / maintenance; operations.md §10).
-        Each pages once per episode and re-arms when the condition clears."""
+        Each pages once per episode and re-arms when the condition clears. A stale-price episode's page also
+        goes through a per-(adapter, symbol) re-page floor of `stale_price_repage_ms` (default 15 min): a
+        flapping sparse feed pages at most once per floor, and the next page carries the count suppressed in
+        between (owner request 2026-11-30: too much rubbish email)."""
         rt = self._runtimes[adapter_id]
         if rt.conn.state is not ConnState.STREAMING:
             return
@@ -2666,18 +2684,32 @@ class IngestionOrchestrator:
                                       "is OPEN")
         for sym in sorted(rt.tick_symbols):
             key = f"stale_price:{adapter_id}:{sym}"
+            title = f"stale price: {adapter_id}:{sym}"
             if self._price_muted_for(adapter_id, sym):
                 rt.tick_wanted_ms[sym] = now     # the grace restarts when the mute ends (e.g. at the open)
-                self._episodes.clear(key)
+                self._stale_episodes.clear(key)
+                self._stale_held.discard(title)
                 continue
             ref = max(rt.last_tick_ms.get(sym, 0), rt.tick_wanted_ms.get(sym, 0))
             if now - ref <= self._stale_price_ms:
-                self._episodes.clear(key)
+                self._stale_episodes.clear(key)
+                self._stale_held.discard(title)
                 continue
             last = rt.last_tick_ms.get(sym)
-            self._episodes.active(key, HIGH, f"stale price: {adapter_id}:{sym}",
-                                  "no tick yet" if last is None else f"no tick for {(now - last) // 1000} s")
+            body = "no tick yet" if last is None else f"no tick for {(now - last) // 1000} s"
+            if not self._stale_episodes.active(key, HIGH, title, body) and title in self._stale_held                     and self._stale_pages.due(title):
+                self._stale_page(HIGH, title, body)   # the open episode's held page, once the floor has passed
         self._check_clean_mids(rt, now)
+
+    def _stale_page(self, severity: str, title: str, body: str) -> None:
+        """The stale-price `Episodes` pager: one page per (adapter, symbol) per `stale_price_repage_ms` (the
+        title names both), with the suppressed count carried by the next page. A page the floor holds back is
+        remembered (`_stale_held`) and sent once the floor has passed while its episode is still open."""
+        if self._stale_pages.due(title):
+            self._stale_held.discard(title)
+        else:
+            self._stale_held.add(title)
+        self._stale_pages.page(title, severity, title, body)
 
     def _check_clean_mids(self, rt: AdapterRuntime, now: int) -> None:
         """Page once per symbol queued for ensure_ticks() (a held symbol or a pnl_ccy cross) that has had no

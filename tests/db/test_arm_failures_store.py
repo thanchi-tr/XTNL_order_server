@@ -172,3 +172,26 @@ async def test_a_folded_episode_records_the_row_without_ping_rows(emu: ArmEmulat
     assert list(emu.t.failures) == ["f-1"] and emu.t.outbox == []
     assert emu.t.failures["f-1"]["ping_id"] == "ping-1"
     assert await store.record(failure(), ping(), queue_ping=False) is False      # a replay writes nothing
+
+
+# ---------------------------------------------------------------------------------------------------- email only
+async def test_an_email_only_term_writes_the_arm_ping_copy_on_arm_email_alone(emu: ArmEmulator, db: EngineDb) -> None:
+    """Design section B14 as changed 2026-11-30: push is optional. The kind `arm` copy names the term's channels in
+    use; the Oversee critical copy still goes by email and mobile push, whatever the ARM channels."""
+    store = F.PgArmFailuresStore(db, ping_channels=("arm_email",))
+    assert await store.record(failure(), ping()) is True
+    crit, arm = emu.t.outbox
+    assert crit["channels"] == ["email", "mobile_push"] and arm["channels"] == ["arm_email"]
+    assert await store.reping("f-1", "ping-1", ping(created_ms=9_000)) is True
+    assert emu.t.outbox[-1]["kind"] == "arm" and emu.t.outbox[-1]["channels"] == ["arm_email"]
+
+
+@pytest.mark.parametrize("channels", [(), ("arm_push",), ("arm_email", "arm_email"), ("arm_email", "email")])
+def test_ping_channels_always_include_arm_email_and_nothing_else(channels: tuple[str, ...]) -> None:
+    with pytest.raises(ValueError):
+        F.ping_channels_checked(channels)
+
+
+def test_the_arm_ping_sql_takes_the_channels_as_a_parameter() -> None:
+    assert "$5::text[]" in F.SQL_ARM_PING_INSERT and "arm_push" not in F.SQL_ARM_PING_INSERT
+    assert F.ping_channels_checked(("arm_email", "arm_push")) == ("arm_email", "arm_push")
