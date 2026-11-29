@@ -333,6 +333,21 @@ async def test_an_email_only_term_wires_its_channels_into_the_relay_the_notices_
         assert stores.engine._ping_channels == ("arm_email",)  # noqa: SLF001
 
 
+async def test_the_running_arm_status_row_fits_the_store_bound(tmp_path: Path, redis: Any, md_redis: Any) -> None:
+    """Live 2026-11-30: the full graph's heartbeat carried 75 counters (about 95 with the config installer's) and the
+    store's bound of 64 refused every write. The running row must pass the store's validation with room to spare."""
+    from src.armconfig.installer import ConfigState
+    from src.db.arm_status_store import MAX_COUNTERS, validate_counters
+
+    runner = await arm_runner(tmp_path, redis, md_redis, HangPools(), Pages())
+    async with running(runner):
+        await until(lambda: runner.arm_started)
+        row = runtime_of(runner).status_row()
+        validate_counters(row.counters)
+        config_counters = 13 + len(ConfigState)          # what a configured installer adds (`config_*`)
+        assert len(row.counters) + config_counters <= MAX_COUNTERS // 2
+
+
 async def test_arm_plan_binds_the_budget_and_reports_failed(tmp_path: Path, redis: Any, md_redis: Any) -> None:
     pages = Pages()
     runner = await arm_runner(tmp_path, redis, md_redis, HangPools(), pages)
