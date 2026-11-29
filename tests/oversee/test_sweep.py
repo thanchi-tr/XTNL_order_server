@@ -511,10 +511,15 @@ async def test_repeating_condition_pages_are_latched() -> None:
 
     sweep = env2.sweep
     env2.pages.clear()
+    hold = CFG.sweep.escalate_after_ms
     for _ in range(3):
         sweep._check_pass_time(2500, 2500)
-    sweep._check_pass_time(200, 3200)                     # a fast pass ends the condition
+    sweep._check_pass_time(200, 3200)                     # one fast pass does not end the condition (2026-11-30)
     sweep._check_pass_time(2000, 6000)
+    assert [p.code for p in env2.pages] == ["slow_pass"]
+    sweep._check_pass_time(200, 6200)
+    sweep._check_pass_time(200, 6200 + hold)              # fast passes for the whole hold end it
+    sweep._check_pass_time(2000, 9000 + hold)
     assert [p.code for p in env2.pages] == ["slow_pass", "slow_pass"]
 
 

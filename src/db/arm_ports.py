@@ -311,7 +311,8 @@ class FailureRecord:
 @dataclass(frozen=True, kw_only=True)
 class FailedPing:
     """The immediate ping (§B8, §B14): the same title (carrying the ping id) and bounded body go out as the
-    critical `info` row through the Oversee relay and as the kind `arm` row on `arm_email` and `arm_push`."""
+    critical `info` row through the Oversee relay and as the kind `arm` row on the term's ARM channels in use
+    (`arm_email`, plus `arm_push` when configured; design D8, §B14)."""
 
     title: str
     body: str

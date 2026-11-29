@@ -67,7 +67,7 @@ findings are `R11-M01` … `R11-M20` (§5); minor ones are `R11-m01` … (§6).
 | Setting (local only, never Supabase) | Default | Effect |
 |---|---|---|
 | `XTNL_MD_ENABLED` | `0` | `start_optional_services()` adds `optional-bootstrap` only when this is `1`. |
-| `XTNL_ARM_ENABLED` | `0` | Adds the ARM tasks; requires `XTNL_MD_ENABLED=1`, every go-live gate wired or accepted (S38e, `XTNL_ARM_GOLIVE_ACCEPT`), both ARM channels and an accepted config (else idle with one page). |
+| `XTNL_ARM_ENABLED` | `0` | Adds the ARM tasks; requires `XTNL_MD_ENABLED=1`, every go-live gate wired or accepted (S38e, `XTNL_ARM_GOLIVE_ACCEPT`), the ARM email channel (push optional since 2026-11-30, design D8) and an accepted config (else idle with one page). |
 | `XTNL_TICK_SYMBOLS` | empty | PR5 tick-only symbols; a separate orchestrator set, never `rt.tick_symbols`. |
 | `XTNL_STONEX_PRICE_UNFILTERED` | `0` | `setRequestedMaxFrequency("unfiltered")` on StoneX price subscriptions; turned on only after the PR3 probe. |
 | `XTNL_ARM_STOP_READS` | `0` | PR9 stop-handle reads; turned on only if PR3 shows manual stop moves are not streamed. |
@@ -2441,7 +2441,7 @@ savepoint; notices `ON CONFLICT DO NOTHING RETURNING notice_id`; `attach_notice`
 reads), `src/db/arm_versions.py` (entry time: first stream OPEN POSITION version, else the entry order's FILLED /
 PARTIALLY_FILLED version with a real broker time; `S_at_T` reads through the 0017 index), `src/db/arm_failures_store.py`
 (`record`: the `arm_failures` row, the critical `OutboxRow(kind="info", severity="critical")` through
-`insert_outbox(tx, ...)` and the kind `arm` row on `arm_email` / `arm_push` in one fenced transaction, idempotent on
+`insert_outbox(tx, ...)` and the kind `arm` row on the term's channels in use (`ping_channels`: `arm_email`, plus `arm_push` when configured, design D8) in one fenced transaction, idempotent on
 replay and on a second open episode of a scope; ping id required in the title, body bounded; `reping`, `note_probe`,
 `open_episodes`; `PgArmFailedClear` for the engine pool under `pg_advisory_xact_lock(ARM_FAILED_LOCK)` with an `after`
 hook in the same transaction), `src/db/arm_status_store.py` (unfenced, forward-only upsert; integer counters only),
@@ -2968,8 +2968,9 @@ S25-S28; (2) a finished body also keeps the notice key (route, bar spec, event, 
 supersede read works on finished rows; order-state fields are dropped; a ping body (plain text: scope, reason code,
 position ids, §B14) is kept as written; (3) "sent once" for the part-5 rule is `delivered_at_ms` (the first channel
 acceptance, set by the reschedule and the finish); (4) there is no attempt cap: a notice ends by delivery, supersede
-or expiry, and a ping retries until delivered (its critical copy goes through the Oversee relay); a channel that is
-not configured is retried at the 60 s cap; (5) the ARM relay sends the ping copy at `high` (Pushover priority 1),
+or expiry, and a ping retries until delivered (its critical copy goes through the Oversee relay); a channel in use
+that is not configured is retried at the 60 s cap, a channel not in use this term (design D8) is dropped from the row and
+never retried, and a row left with no channel in use that no channel took is finished `undeliverable`; (5) the ARM relay sends the ping copy at `high` (Pushover priority 1),
 never `critical` (Pushover emergency priority, RT-M4); (6) the pages ("ARM channel X failing", an expired ADJUST
 notice) go through an injected `page(severity, title, body)` callable that S32 wires to the Oversee route; (7)
 `CHANNEL_VARS` is a frozenset of the literal names (the dead-man receiver's coverage test reads them; a set keeps the
@@ -3192,7 +3193,7 @@ value pages, name only, and parks), the lockout scan in `asyncio.to_thread` unde
 with a page; an incomplete scan raises, paged on the third in a row), the `redis-md` clients with one PING inside 3 s
 (a failure only logs: market data GAPPED), the graph, closer `redis-md`, the seeded tick hook and the per-market
 interval hook, the instrument check of the tick-only symbols (unknown ones paged by name), the plan's market-data
-handlers and tasks; ARM (flag on): both channels (else idle with one page), the ARM pool (`default_arm_pool`:
+handlers and tasks; ARM (flag on): the email channel (push optional since 2026-11-30, design D8; else idle with one page), the ARM pool (`default_arm_pool`:
 `LazyPgSource`, `min_size` 0, connect 3 s, `create_arm_source` with `arm_connection_init` = the engine init then
 `SET ROLE xtnl_arm`; `arm_application_name` = `xtnl:<rev>:<node>:arm` cut to 63) reached with `SELECT 1` and retried
 1 s doubling to 30 s within the term, `GuardedEngineDb` whose lost fence goes to `on_fence_lost`, closer `arm-pool`
@@ -3272,7 +3273,7 @@ import no `src.marketdata` / `src.riskmgr` / optional runtime module (bootstrap)
   `ctx.exempt_wait`, a violation parks with a page, an incomplete scan raises and pages after 3 in a row; `redis-md`
   clients (connect 3 s) and the ARM pool (copy of `LazyPgSource`, `min_size=0`, `connect_timeout_s=3.0`, wrapped in
   `GuardedEngineDb`, `application_name = xtnl:<rev>:<node>:arm` truncated to 63 characters so the successor's terminate
-  reaches it, RT-M11; `SET ROLE xtnl_arm` in its init); both ARM channels required for the ARM; `ensure_months` for the
+  reaches it, RT-M11; `SET ROLE xtnl_arm` in its init); the ARM email channel required for the ARM (push optional since 2026-11-30, design D8); `ensure_months` for the
   current and next month of both partitioned tables; open `arm_failures` read before the BarClock (unreadable = advise
   nothing); handlers registered; tasks added idempotently through `has()`; the late-bound `session._md_hook` set; extra
   closers registered; `ARM_SINKS` asserted by the scanner; then a stamping park loop under `set_exempt("bootstrap
@@ -5343,7 +5344,7 @@ behind `XTNL_MIGRATIONS_ACCEPTED_UPTO`. `python -m src.ops arm gates` must show 
 | Sign-off of the S25 change to the S19 module `src/riskmgr/registry.py` (timing-row check on `new_pin=True`, re-exports; S25 deviation 2) | S26 (the first arming caller) | the change stays in the tree, tested; it runs only on a new pin and has no other `src` caller yet |
 | PR3 probe run: `.venv/Scripts/python.exe -m src.adapters.stonex.probe_bars` with the `STONE_X_*` variables set in the user's own shell | S39; StoneX ARM enablement; `XTNL_STONEX_PRICE_UNFILTERED`, `XTNL_ARM_STOP_READS` | the build uses `MockBrokerAdapter` bars; StoneX `fetch_price_bars` stays "not supported", so the ARM would mark StoneX positions UNSUPPORTED |
 | `deploy/local/new-md-credentials.ps1` run by the user (two `redis-md` passwords, ACL file, HMAC key in the Windows User environment) | real `redis-md` on the PC | fakeredis with lupa in tests; the `md`-marked tests skip without `ORDER_SERVER_TEST_REDIS_MD` |
-| ARM channel accounts (separate SMTP or SES account; ntfy with a token or Pushover) as `XTNL_ARM_*` in the User environment | enabling the ARM (both channels are required) | `RecordingChannel` in tests; with them missing the ARM does not start and one page names the missing channel |
+| ARM channel accounts (separate SMTP or SES account; ntfy with a token or Pushover) as `XTNL_ARM_*` in the User environment | enabling the ARM (the email channel is required, push optional since 2026-11-30, design D8) | `RecordingChannel` in tests; with them missing the ARM does not start and one page names the missing channel |
 | Supabase project: apply `deploy/supabase/arm_schema.sql`, create `xtnl_arm_reader` / `xtnl_arm_writer`, MFA on the account, network restrictions, pinned CA, `XTNL_ARM_CONFIG_DSN` | S33 live use | a fake config source in tests; without a DSN the ARM is idle (one notice, one page) |
 | Optional: TradingView Pine exports for the ATR golden vectors | S18 | independent reference implementation and hand-checked vectors |
 | Optional: an off-PC dead-man receiver | the PC backstop | stated as accepted: on the single PC the ping goes out when PostgreSQL returns |

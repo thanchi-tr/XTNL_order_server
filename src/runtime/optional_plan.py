@@ -769,7 +769,8 @@ class OptionalRuntime:
         md = svc.md
         # S39b (gate uptime_suspend): a job whose run spans a PC sleep is never a timeout or a fault
         jobs = JobRunner(suspend_after_ms=SUSPEND_AFTER_MS)
-        engine_failures = arm.failures if engine_db is arm.db else PgArmFailuresStore(engine_db)
+        engine_failures = (arm.failures if engine_db is arm.db
+                           else PgArmFailuresStore(engine_db, ping_channels=arm.channels_in_use))
         span = LateSpanProbe()
         # S38e: every probe port wired (series reads over md-bars, the version probe over the registry and the job
         # runner), so every FAILED scope kind can be cleared; none is None (asserted by tests/runtime/
@@ -801,6 +802,9 @@ class OptionalRuntime:
         renderer = SendTimeRenderer(md.port, keyring=lambda: md.settings.keyring)
         relay = ArmRelay(PgArmOutboxStore(engine_db), channels.channels, renderer=renderer,
                          disabled=channels.disabled, issues=channels.issues, lease_valid=s.ctx.lease.lease_valid,
+                         # design §B14 (2026-11-30): the term's channels in use (email, plus push when configured);
+                         # any other channel on a row is dropped, never retried
+                         in_use=arm.channels_in_use,
                          clock_ms=s.ctx.clock_ms, page=svc.pager.page, drain_notices=self.controls.drain,
                          channel_source=rotating,
                          footer=lambda: s.email_footer(),   # read at send time
@@ -815,7 +819,8 @@ class OptionalRuntime:
         notices = ArmNotices(store=store, outbox=PgArmOutboxInserter(), routes=RouteBook(),
                              policies=AcceptedPolicies(accepted), grid=grid, pager=svc.pager, clock=clock,
                              settings=settings, failed=failed, fatal=is_lost_fence, unmanaged=self._unmanaged_count,
-                             channels_configured=lambda names: not (set(names) & disabled))
+                             channels_configured=lambda names: not (set(names) & disabled),
+                             channels_in_use=arm.channels_in_use)
         snapshot = PgTrackerSnapshot(engine_db, integrity_incident=self._integrity_incident,
                                      catchup_verified=self._catchup_verified)
         tracker = ArmTracker(

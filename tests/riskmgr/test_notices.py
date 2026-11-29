@@ -674,3 +674,39 @@ async def test_the_barclock_hands_the_shown_flag_to_the_notice_sink() -> None:
     post, = g.outbox.bodies("POST")
     assert [i.position_id for i in post.items] == ["P1"] and post.part == 0
     assert g.store.notice_of("P2") == 0
+
+
+# ---------------------------------------------------------------------------------------------------- email only
+async def test_an_email_only_term_routes_every_notice_to_arm_email() -> None:
+    """Design section B14 as changed 2026-11-30 (user: "Yes, email only"): with `arm_email` the only channel in use a
+    policy naming push routes to email alone, a push-only route falls back to `arm_email`, and the daily TEST goes once,
+    on email."""
+    g = rig(in_use=("arm_email",))
+    g.policies.pre = ("arm_push",)
+    g.policies.post = ("arm_email", "arm_push")
+    r = row("P1")
+    g.add(r)
+    await g.commit("PRE", T1, (decision(r, event="PRE", caveats=(FIRST_BAR_CONDITIONAL,)), True), at=T1 - 40_000)
+    await g.commit("POST", T1, (decision(r), True), at=T1 + 5_000)
+    assert g.outbox.rows and all(o.channels == ("arm_email",) for o in g.outbox.rows)
+    t = rig(in_use=("arm_email",))
+    t.add(row("P1"))
+    day = T1 - T1 % 86_400_000
+    t.clock.now = day + 86_399_999
+    await t.notices.step()
+    assert [b.channel for b in t.outbox.bodies("TEST")] == ["arm_email"]
+    assert {o.channels for o in t.outbox.rows if o.meta.event == "TEST"} == {("arm_email",)}
+
+
+async def test_push_in_use_keeps_the_policy_channels() -> None:
+    g = rig(in_use=("arm_email", "arm_push"))
+    g.policies.post = ("arm_email", "arm_push")
+    r = row("P1")
+    g.add(r)
+    await g.commit("POST", T1, (decision(r), True), at=T1 + 5_000)
+    assert {o.channels for o in g.outbox.rows} == {("arm_email", "arm_push")}
+
+
+def test_arm_email_is_always_in_use() -> None:
+    with pytest.raises(ValueError):
+        rig(in_use=("arm_push",))

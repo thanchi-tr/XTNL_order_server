@@ -347,7 +347,8 @@ def takeover(g: Rig) -> ArmNotices:
                       settings=ArmSettings(), notices=NoticeSettings(test_at_ms_of_day=86_399_999))
 
 
-def rig(*, mode: str = "every_bar", fold: str = "inside", aliases: bool = True, now: int = T1) -> Rig:
+def rig(*, mode: str = "every_bar", fold: str = "inside", aliases: bool = True, now: int = T1,
+        in_use: tuple[str, ...] | None = None) -> Rig:
     store = NStore()
     outbox = FakeOutbox()
     store.outbox = outbox
@@ -357,5 +358,5 @@ def rig(*, mode: str = "every_bar", fold: str = "inside", aliases: bool = True, 
     routes = RouteBook({(ADAPTER, ACCOUNT): ROUTE} if aliases else {})
     notices = ArmNotices(store=store, outbox=outbox, routes=routes, policies=policies, grid=Grid(),
                          pager=Pager(rec.page, lambda t, b: None), clock=clock, settings=ArmSettings(),
-                         notices=NoticeSettings(fold=fold, test_at_ms_of_day=86_399_999))
+                         notices=NoticeSettings(fold=fold, test_at_ms_of_day=86_399_999), channels_in_use=in_use)
     return Rig(store, outbox, clock, rec, notices, policies)

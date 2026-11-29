@@ -3,8 +3,9 @@
 
 * `PgArmFailuresStore.record(failure, ping)`: **one fenced transaction** inserts the `arm_failures` row, the ping's
   critical copy (`OutboxRow(kind="info", severity="critical")` through `insert_outbox(tx, ...)`, delivered by the
-  Oversee relay on email and mobile push with its escalation) and the kind `arm` row on `arm_email` and `arm_push`
-  (the ARM relay's), so all three commit or none does. The insert is `ON CONFLICT DO NOTHING` (`must=False`): a
+  Oversee relay on email and mobile push with its escalation) and the kind `arm` row on the term's ARM channels in
+  use (`ping_channels`: `arm_email`, plus `arm_push` when configured, design §B14; the ARM relay's), so all three
+  commit or none does. The insert is `ON CONFLICT DO NOTHING` (`must=False`): a
   replayed episode (same `failure_id`, from memory or the `FailedSpoolPort`) or a second open episode of the same
   scope (the partial unique index) writes nothing and queues no second ping. The ping id must be in the title; the
   body is bounded (`MAX_PING_BODY`). Never `EngineSession.page`, which would queue a second critical row.
@@ -49,6 +50,7 @@ CODE_PATTERN: Final = re.compile(REASON_PATTERN.strip("^$"))
 MAX_PING_TITLE: Final = 200
 MAX_PING_BODY: Final = 2_000
 ARM_PING_CHANNELS: Final = ("arm_email", "arm_push")
+"""The ARM channels a kind `arm` ping copy may name; a store writes the term's channels in use (`ping_channels`)."""
 
 SQL_FAILURE_INSERT: Final = (
     "INSERT INTO arm_failures (failure_id, scope_kind, scope_id, edge_code, reason, probe_kind, ping_id, counters, "
@@ -59,7 +61,7 @@ SQL_FAILURE_INSERT: Final = (
 #: The kind `arm` copy of the ping (no RETURNING: `xtnl_arm` has INSERT only on the outbox; never expires).
 SQL_ARM_PING_INSERT: Final = (
     "INSERT INTO notification_outbox (created_at_ms, severity, channels, subject, body, kind) "
-    "SELECT $2::bigint, 'CRITICAL', ARRAY['arm_email', 'arm_push']::text[], $3::text, $4::text, 'arm' "
+    "SELECT $2::bigint, 'CRITICAL', $5::text[], $3::text, $4::text, 'arm' "
     f"WHERE {FENCE}"
 )
 SQL_FAILURE_REPING: Final = (
@@ -116,11 +118,21 @@ def bounded_ping(ping_id: str, ping: FailedPing) -> FailedPing:
     return FailedPing(title=ping.title[:MAX_PING_TITLE], body=body, created_ms=ping.created_ms)
 
 
-async def _queue_ping(tx: FencedTx, ping: FailedPing) -> None:
-    """The critical copy (Oversee relay) and the kind `arm` copy, in the caller's fenced transaction."""
+def ping_channels_checked(channels: Sequence[str]) -> tuple[str, ...]:
+    """The kind `arm` ping copy's channels: `arm_email` (always in use, design §B14) plus `arm_push` when the term
+    uses it; no repeats, nothing else (the 0016 CHECK)."""
+    out = tuple(channels)
+    if "arm_email" not in out or len(set(out)) != len(out) or not set(out) <= set(ARM_PING_CHANNELS):
+        raise ValueError(f"ping channels must include arm_email and be a subset of {ARM_PING_CHANNELS}")
+    return out
+
+
+async def _queue_ping(tx: FencedTx, ping: FailedPing, channels: Sequence[str] = ARM_PING_CHANNELS) -> None:
+    """The critical copy (Oversee relay: email and mobile push, whatever the ARM channels) and the kind `arm` copy on
+    the term's ARM channels in use, in the caller's fenced transaction."""
     await insert_outbox(tx, [OutboxRow(kind="info", severity="critical", title=ping.title, body=ping.body,
                                        created_ms=ping.created_ms)])
-    await tx.write(SQL_ARM_PING_INSERT, ping.created_ms, ping.title, ping.body, must=True)
+    await tx.write(SQL_ARM_PING_INSERT, ping.created_ms, ping.title, ping.body, list(channels), must=True)
 
 
 def failure_from_row(r: Row) -> OpenFailure:
@@ -139,10 +151,12 @@ def failure_from_row(r: Row) -> OpenFailure:
 
 class PgArmFailuresStore(ArmFailuresStore):
     """The FAILED record, re-ping, probe notes and open-episode read over `db` (the ARM pool, or the engine pool
-    when the ARM pool is the fault: the caller chooses)."""
+    when the ARM pool is the fault: the caller chooses). `ping_channels`: the ARM channels in use this term (design
+    §B14: `arm_email`, plus `arm_push` when configured), named on the kind `arm` ping copy."""
 
-    def __init__(self, db: EngineDb) -> None:
+    def __init__(self, db: EngineDb, *, ping_channels: Sequence[str] = ARM_PING_CHANNELS) -> None:
         self._db = db
+        self._ping_channels = ping_channels_checked(ping_channels)
 
     async def record(self, failure: FailureRecord, ping: FailedPing, *, queue_ping: bool = True) -> bool:
         validate_failure(failure)
@@ -153,7 +167,7 @@ class PgArmFailuresStore(ArmFailuresStore):
                 failure.reason, failure.probe_kind, failure.ping_id, json_dumps(dict(failure.counters)),
                 list(failure.position_ids), failure.first_fault_at_ms, failure.entered_at_ms, out.created_ms) > 0
             if inserted and queue_ping:
-                await _queue_ping(tx, out)
+                await _queue_ping(tx, out, self._ping_channels)
         return inserted
 
     async def reping(self, failure_id: str, ping_id: str, ping: FailedPing) -> bool:
@@ -161,7 +175,7 @@ class PgArmFailuresStore(ArmFailuresStore):
         async with self._db.transaction() as tx:
             open_ = await tx.write(SQL_FAILURE_REPING, failure_id, out.created_ms, ping_id) > 0
             if open_:
-                await _queue_ping(tx, out)
+                await _queue_ping(tx, out, self._ping_channels)
         return open_
 
     async def note_probe(self, failure_id: str, at_ms: int, result: str) -> bool:
@@ -212,4 +226,4 @@ if TYPE_CHECKING:
 __all__ = ["ARM_FAILED_LOCK", "ARM_PING_CHANNELS", "AfterClear", "FAILURE_COLS", "MAX_PING_BODY", "MAX_PING_TITLE",
            "PgArmFailedClear", "PgArmFailuresStore", "SQL_ARM_FAILED_LOCK", "SQL_ARM_PING_INSERT",
            "SQL_FAILURES_OPEN", "SQL_FAILURE_CLEAR", "SQL_FAILURE_INSERT", "SQL_FAILURE_PROBE", "SQL_FAILURE_REPING",
-           "bounded_ping", "failure_from_row", "validate_failure"]
+           "bounded_ping", "failure_from_row", "ping_channels_checked", "validate_failure"]

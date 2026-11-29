@@ -207,6 +207,12 @@ class NotificationSettings:
         return self.push is not None
 
 
+def ntfy_without_token(push: PushSettings | None) -> bool:
+    """An ntfy push with no access token (design PR4: the ARM's push is "ntfy with a token, or Pushover"; a token-less
+    topic is anyone's to read, so the ARM never uses one). Oversee's own push may still be a token-less topic."""
+    return push is not None and push.provider == "ntfy" and not push.token
+
+
 def _get(e: Mapping[str, str], name: str) -> str | None:
     v = e.get(name)
     return v.strip() if v is not None and v.strip() else None

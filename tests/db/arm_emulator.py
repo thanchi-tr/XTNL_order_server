@@ -497,8 +497,9 @@ class ArmEmulator:
         self._in_tx()
         if not self._fenced(a):
             return 0
+        channels = list(a[4])                  # $5: the term's ARM channels in use (design D8 / section B14)
         self.t.outbox.append({"created": a[1], "severity": "CRITICAL", "title": a[2], "body": a[3], "kind": "arm",
-                              "channels": ["arm_email", "arm_push"]})
+                              "channels": channels})
         return 1
 
     def _open(self, fid: str) -> dict[str, Any] | None:

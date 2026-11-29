@@ -4,7 +4,7 @@
 assignment, decides on each bar end whether the stop should move (for example to break-even) and sends a notice to
 the ARM channels. It never places, modifies or cancels an order and never closes a position; acting on a notice is a
 human decision taken in the broker's own platform. It is **optional**: it runs only with `XTNL_MD_ENABLED=1` and
-`XTNL_ARM_ENABLED=1`, both ARM channels and an accepted configuration; enabling, pausing, failing or disabling it never
+`XTNL_ARM_ENABLED=1`, the ARM email channel (push is optional, design D8) and an accepted configuration; enabling, pausing, failing or disabling it never
 affects ingestion, Oversee, the gate or leadership (design §B1-§B3, §C2). Notices, pages, tickets and this runbook name
 positions by id and outcome codes only: never a price, a level, an R value, a spread or an account amount.
 
@@ -74,8 +74,11 @@ Go to "FAILED: find the cause, run the first command, clear" below.
   /etc/xtnl/engine.env` exits 0 (PC: `$OPS arm gates` in a new shell, which reads the Windows User environment).
 * Secrets (design §C2, never printed): `XTNL_ARM_CONFIG_DSN` (Supabase reader), the ARM channel credentials
   `XTNL_ARM_SMTP_USERNAME`, `XTNL_ARM_SMTP_PASSWORD` or `XTNL_ARM_SES_*`, `XTNL_ARM_PUSH_TOKEN`, `XTNL_ARM_PUSH_USER`
-  (a separate account from Oversee's channels; design PR4: ntfy with a token, or Pushover, so an ntfy push without
-  `XTNL_ARM_PUSH_TOKEN` leaves the ARM idle with "ARM not started"). AWS: the Secrets Manager secret. PC: the Windows
+  (a separate account from Oversee's channels). Only the email channel is required (design D8, 2026-11-30): without
+  it the ARM stays idle with "ARM not started". Push is optional; design PR4 allows ntfy with a token, or Pushover, so
+  an ntfy push without `XTNL_ARM_PUSH_TOKEN` is never used and the ARM runs on email alone (the start log says
+  "ARM notices go by email only this term"). The urgent FAILED ping still reaches the phone through Oversee's own
+  push channel. AWS: the Secrets Manager secret. PC: the Windows
   User environment.
 * The Supabase project provisioned (`deploy/supabase/arm_schema.sql`, self-check) and a document accepted locally.
 
@@ -97,7 +100,7 @@ $OPS arm failed show                     # open FAILED episodes, reason, probe k
 * `arm_status` (the `arm-status` loop's row): `running` true on the leader, `paused` false, failed scopes 0.
 * Metrics: `xtnl_arm_failed_scopes` 0, `xtnl_arm_paused` 0, `xtnl_arm_positions{view="overdue"}` 0,
   `xtnl_arm_oldest_undelivered_notice_age_seconds` small or absent.
-* `$OPS arm notify-test --operator <you> --reason "<ticket>"` queues one TEST notice per ARM channel; both arrive.
+* `$OPS arm notify-test --operator <you> --reason "<ticket>"` queues one TEST notice per ARM channel in use (email; push too when configured, design D8); each one arrives.
 * `$OPS arm registry check --against-db` exits 0 (every pinned version is in this build).
 * Ingestion and Oversee unchanged (`xtnl_risksweep_oldest_pass_age_seconds`, `xtnl_ingest_events_total`).
 

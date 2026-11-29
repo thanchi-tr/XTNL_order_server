@@ -22,8 +22,8 @@ the task, so every step below runs once per term and a restart resumes where the
    writer-token form of it. The session closing during any await drops what was built (`register_closer` False:
    the caller closes it).
 4. **ARM** (only with `XTNL_ARM_ENABLED=1`): every go-live gate wired or accepted (`src.riskmgr.golive`, plan S38e:
-   else idle for the term with one page naming the open gate ids); both ARM channels (else idle with one page naming
-   the missing one);
+   else idle for the term with one page naming the open gate ids); the ARM email channel (else idle with one page;
+   push is optional, design §B14 as changed 2026-11-30, and `ArmServices.channels_in_use` fixes the term's channels);
    the ARM pool (a copy of the term pool's `LazyPgSource`, `min_size` 0, connect timeout 3 s, wrapped in
    `GuardedEngineDb`, `application_name` `xtnl:<rev>:<node>:arm` cut to 63 characters so the successor's terminate
    reaches it, RT-M11; `SET ROLE xtnl_arm` in its connection init), retried 1 s doubling to 30 s within the term; the
@@ -93,6 +93,9 @@ from src.runtime.optional_md import MdInputs, MdServices, build_md_services, com
 from src.runtime.optional_settings import (
     OptionalSettings,
     arm_channel_problems,
+    arm_channels_in_use,
+    arm_push_misconfigured,
+    arm_push_unused_reason,
     check_tick_symbols,
     parse_optional_settings,
     resolved_environ,
@@ -199,6 +202,9 @@ class ArmServices:
     stop_reads: StopHandleReadPortImpl
     sinks: SinkChain
     application_name: str
+    channels_in_use: tuple[str, ...] = ("arm_email", "arm_push")
+    """The ARM channels this term sends on (`arm_channels_in_use`, design §B14: `arm_email`, plus `arm_push` when
+    configured); the ping store, the notices and the ARM relay follow it."""
     open_failures: list[OpenFailure] | None = None
     """The open `arm_failures` episodes read before any advice; None while unreadable (advise nothing)."""
     privilege_problems: tuple[str, ...] = ()
@@ -639,11 +645,20 @@ class OptionalBootstrapRunner:
         db = GuardedEngineDb(pool, lambda: s.epoch, self._fence_lost)
         status = PgArmStatusStore(pool)
         spool = FailedSpoolPortImpl(self.deps.spool_dir / SPOOL_FILE, pager=svc.pager.page)
+        # design §B14 (2026-11-30): email is required, push optional; the channels in use are fixed for the term
+        environ = self.deps.resolved_environ()
+        in_use = arm_channels_in_use(environ)
+        push_unused = arm_push_unused_reason(environ)
+        if push_unused is not None:
+            # a push provider set but unusable (a token-less ntfy, PR4, or a bad setting) is a warning; no push
+            # settings at all is the intended email-only setup (D8)
+            level = logging.WARNING if arm_push_misconfigured(environ) else logging.INFO
+            log.log(level, "ARM notices go by email only this term: %s", push_unused)
         return ArmServices(
-            pool=pool, db=db, failures=PgArmFailuresStore(db), status=status, spool=spool,
+            pool=pool, db=db, failures=PgArmFailuresStore(db, ping_channels=in_use), status=status, spool=spool,
             pg_health=PgHealthPortImpl(s.pg_last_fenced_commit_ms, s.sweep_pg_unreachable),
             stop_reads=StopHandleReadPortImpl(s.orchestrator.reread_stop_orders),
-            sinks=self.deps.plan.arm_sinks(svc), application_name=name)
+            sinks=self.deps.plan.arm_sinks(svc), application_name=name, channels_in_use=in_use)
 
     async def _prepare_arm(self, ctx: TaskContext, svc: OptionalServices, arm: ArmServices) -> None:
         s = self.session

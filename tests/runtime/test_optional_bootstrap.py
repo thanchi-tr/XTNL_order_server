@@ -439,18 +439,51 @@ async def test_unreadable_open_failures_advise_nothing_and_retry(tmp_path: Path,
         assert added == ["arm"]
 
 
-async def test_a_missing_arm_channel_leaves_the_arm_idle_with_one_page(
+async def test_a_missing_arm_email_channel_leaves_the_arm_idle_with_one_page(
         tmp_path: Path, redis: Any, md_redis: Any) -> None:
     pages = Pages()
     s = make_session(tmp_path, redis, flags=OptionalFlags(md_enabled=True, arm_enabled=True), pages=pages)
-    channels = {k: v for k, v in ARM_CHANNELS.items() if "PUSH" not in k}
+    channels = {k: v for k, v in ARM_CHANNELS.items() if "SMTP" not in k and "EMAIL" not in k}
     pools = Pools()
     runner = OptionalBootstrapRunner(s, deps(tmp_path, md_redis, {**MD_ENV, **channels}, arm_pool=pools))
     async with running(runner) as ctx:
         await until(lambda: ctx.exempt_reason == EXEMPT_COMPLETE)
         await asyncio.sleep(0.05)
         assert runner.md_started and runner.arm_idle_reason == "arm_channels" and pools.built == []
-        assert pages.titles() == ["ARM not started"] and "push" in pages.items[0][2]
+        assert pages.titles() == ["ARM not started"] and "email" in pages.items[0][2]
+
+
+@pytest.mark.parametrize("drop", ["no_push", "ntfy_without_token"])
+async def test_the_arm_starts_on_email_alone(tmp_path: Path, redis: Any, md_redis: Any, drop: str) -> None:
+    """Design section B14 as changed 2026-11-30 (user: "Yes, email only"; "make sure even with just email only, it
+    still able to start ARM"): no push channel, or a token-less ntfy one (PR4: never used), still starts the ARM,
+    with `arm_email` the only channel in use and no "ARM not started" page."""
+    pages = Pages()
+    s = make_session(tmp_path, redis, flags=OptionalFlags(md_enabled=True, arm_enabled=True), pages=pages)
+    if drop == "no_push":
+        channels = {k: v for k, v in ARM_CHANNELS.items() if "PUSH" not in k}
+    else:
+        channels = {k: v for k, v in ARM_CHANNELS.items() if k != "XTNL_ARM_PUSH_TOKEN"}
+    pools = Pools()
+    runner = OptionalBootstrapRunner(s, deps(tmp_path, md_redis, {**MD_ENV, **channels}, arm_pool=pools))
+    async with running(runner):
+        await until(lambda: runner.arm_started)
+        assert runner.arm_idle_reason is None and len(pools.built) == 1
+        assert runner.services is not None and runner.services.arm is not None
+        assert runner.services.arm.channels_in_use == ("arm_email",)
+        assert "ARM not started" not in pages.titles()
+
+
+async def test_the_arm_uses_push_when_it_is_configured_with_a_token(
+        tmp_path: Path, redis: Any, md_redis: Any) -> None:
+    pages = Pages()
+    s = make_session(tmp_path, redis, flags=OptionalFlags(md_enabled=True, arm_enabled=True), pages=pages)
+    pools = Pools()
+    runner = OptionalBootstrapRunner(s, deps(tmp_path, md_redis, {**MD_ENV, **ARM_CHANNELS}, arm_pool=pools))
+    async with running(runner):
+        await until(lambda: runner.arm_started)
+        assert runner.services is not None and runner.services.arm is not None
+        assert runner.services.arm.channels_in_use == ("arm_email", "arm_push")
 
 
 #: Two synthetic OPEN gates: since 2026-11-26 no real gate is OPEN (pr3_stop_children measured, pr3_roll_prints

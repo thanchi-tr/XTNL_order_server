@@ -3,7 +3,10 @@ S28, R11-M14, R11-M19).
 
 **Routes.** Notices group positions by a locally configured account alias (`RouteBook`; an account with no alias is
 routed as `adapter_id:account_id`). Each route's `route_policy` (`mode` `every_bar` | `actionable`, `pre_channels`,
-`post_channels`) comes from the accepted document (`AcceptedPolicies`, the §B8 defaults while there is none).
+`post_channels`) comes from the accepted document (`AcceptedPolicies`, the §B8 defaults while there is none). A
+notice goes to its policy's channels that are in use this term (`channels_in_use`, design §B14 as changed 2026-11-30:
+`arm_email` always, `arm_push` only when configured), or to `arm_email` when none of them is; the TEST goes once per
+channel in use.
 
 **No decision without a notice.** Every notice transaction reads "decisions of this route with `notice_id` IS NULL"
 (`ArmStateTxn.unnoticed_decisions`) and either attaches each to the notice it is rendered in or marks it with the
@@ -135,6 +138,8 @@ TEST: Final = "TEST"
 MD_RESET: Final = "MD_RESET"
 FAILED_CLEARED: Final = "FAILED_CLEARED"
 GLOBAL_ROUTE: Final = "*"
+EMAIL_CHANNEL: Final = "arm_email"
+"""The ARM channel always in use (design §B14 as changed 2026-11-30: email required, push optional)."""
 FOLDS: Final = ("inside", "separate", "off")
 """Q9: extras inside the per-bar notice (default), separate, or off."""
 AT_TARGET: Final = Outcome.AT_TARGET_UNCONFIRMED.value
@@ -428,6 +433,7 @@ class ArmNotices:
                  notices: NoticeSettings | None = None, failed: FailedLinesPort | None = None,
                  unmanaged: Callable[[], int] | None = None,
                  channels_configured: Callable[[tuple[str, ...]], bool] | None = None,
+                 channels_in_use: Sequence[str] | None = None,
                  fatal: Callable[[BaseException], bool] | None = None, registry: ArmRegistry = REGISTRY) -> None:
         self._store = store
         self._registry = registry
@@ -442,6 +448,11 @@ class ArmNotices:
         self._failed = failed
         self._unmanaged = unmanaged or (lambda: 0)
         self._configured = channels_configured or (lambda channels: True)
+        # design §B14 (2026-11-30): the term's ARM channels in use (`arm_email`, plus `arm_push` when configured);
+        # None means every channel. A notice routes to its policy's channels in use, or `arm_email` when none is.
+        self._in_use: frozenset[str] | None = None if channels_in_use is None else frozenset(channels_in_use)
+        if self._in_use is not None and EMAIL_CHANNEL not in self._in_use:
+            raise ValueError("arm_email is always in use (design §B14)")
         self._fatal = fatal or is_lost_fence
         self.counters = NoticeCounters()
         self._info: dict[PositionKey, _Info] = {}
@@ -889,10 +900,23 @@ class ArmNotices:
         await self._enqueue(tx, st, body, policy.pre_channels if event == PRE else policy.post_channels)
         st.counts.items += len(items)
 
+    def _routed(self, channels: Sequence[str]) -> tuple[str, ...]:
+        """`channels` narrowed to the term's channels in use; `arm_email` (always in use) when none of them is, so a
+        notice is never left without a channel (§B14; the 0016 CHECK refuses an empty route)."""
+        if self._in_use is None:
+            return tuple(channels)
+        return tuple(c for c in channels if c in self._in_use) or (EMAIL_CHANNEL,)
+
+    def _test_channels(self) -> tuple[str, ...]:
+        """The TEST notice channels in use this term (one TEST per channel in use)."""
+        if self._in_use is None:
+            return tuple(self._cfg.test_channels)
+        return tuple(c for c in self._cfg.test_channels if c in self._in_use)
+
     async def _enqueue(self, tx: ArmStateTxn, st: _Stage, body: NoticeBody, channels: tuple[str, ...]) -> None:
         assert body.expires_at_ms is not None
         await self._outbox.enqueue(tx, OutboxNotice(
-            notice_id=body.notice_id, route=body.route, channels=tuple(channels), subject=subject(body),
+            notice_id=body.notice_id, route=body.route, channels=self._routed(channels), subject=subject(body),
             body=encode_body(body), created_ms=body.created_ms, expires_at_ms=body.expires_at_ms,
             meta=NoticeMeta(route=body.route, bar_spec=body.bar_spec, event=body.event, bar_end_ms=body.bar_end_ms,
                             part=body.part, item_key=body.item_key)))
@@ -935,7 +959,7 @@ class ArmNotices:
             return ()
 
     def _page_overdue(self, route: str, policy: RoutePolicy) -> None:
-        if route in self._paged or not self._configured(tuple(policy.post_channels)):
+        if route in self._paged or not self._configured(self._routed(policy.post_channels)):
             return
         self._paged.add(route)
         self.counters.pages += 1
@@ -1031,7 +1055,7 @@ class ArmNotices:
         if self._test_done == day or now < day + self._cfg.test_at_ms_of_day:
             return
         counts = self._counts(None)
-        for channel in self._cfg.test_channels:
+        for channel in self._test_channels():
             async with self._tx() as (tx, st):
                 nid = await tx.insert_notice(NoticeRow(route=GLOBAL_ROUTE, event=TEST, bar_end_ms=day,
                                                        item_key=channel, created_at_ms=now))
@@ -1047,7 +1071,7 @@ class ArmNotices:
         committed (a channel already sent is a key conflict on the retry)."""
         for at_ms in list(self._tests_asked):
             counts = self._counts(None)
-            for channel in self._cfg.test_channels:
+            for channel in self._test_channels():
                 async with self._tx() as (tx, st):
                     nid = await tx.insert_notice(NoticeRow(route=GLOBAL_ROUTE, event=TEST, bar_end_ms=at_ms,
                                                            item_key=channel, created_at_ms=now))

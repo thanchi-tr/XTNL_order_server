@@ -9,6 +9,9 @@ from src.runtime.optional_settings import (
     OptionalFlags,
     OptionalSettings,
     arm_channel_problems,
+    arm_channels_in_use,
+    arm_push_misconfigured,
+    arm_push_unused_reason,
     check_tick_symbols,
     parse_optional_settings,
     parse_tick_symbols,
@@ -68,22 +71,46 @@ def test_problems_never_carry_a_secret() -> None:
     assert "topsecret" not in text and KEY[2:] not in text
 
 
-def test_arm_channels_both_required() -> None:
+def test_arm_email_is_required_and_push_is_optional() -> None:
+    """Design section B14 as changed 2026-11-30 (user: "Yes, email only"): the ARM starts on email alone; push is used
+    only when configured and, for ntfy, with a token (PR4)."""
     both = {"XTNL_ARM_SMTP_HOST": "smtp.example.test", "XTNL_ARM_SMTP_FROM": "arm@example.test",
             "XTNL_ARM_ALERT_EMAIL_TO": "ops@example.test", "XTNL_ARM_PUSH_PROVIDER": "ntfy",
             "XTNL_ARM_PUSH_URL": "https://ntfy.example.test/arm", "XTNL_ARM_PUSH_TOKEN": "tok-secret-1"}
     assert arm_channel_problems(both) == []
-    # design PR4: ntfy with a token, or Pushover; a token-less ntfy topic is one push problem, named, no value
+    assert arm_channels_in_use(both) == ("arm_email", "arm_push") and arm_push_unused_reason(both) is None
+    # email only: no problem, push not in use
+    email_only = {k: v for k, v in both.items() if "PUSH" not in k}
+    assert arm_channel_problems(email_only) == []
+    assert arm_channels_in_use(email_only) == ("arm_email",)
+    assert "not configured" in (arm_push_unused_reason(email_only) or "")
+    # design PR4: a token-less ntfy topic is never used (no problem: the ARM runs on email), named, no value
     no_token = {k: v for k, v in both.items() if k != "XTNL_ARM_PUSH_TOKEN"}
-    got = arm_channel_problems(no_token)
-    assert len(got) == 1 and "push" in got[0] and "XTNL_ARM_PUSH_TOKEN" in got[0]
-    assert "ntfy.example.test" not in got[0] and "/arm" not in got[0]
+    assert arm_channel_problems(no_token) == []
+    assert arm_channels_in_use(no_token) == ("arm_email",)
+    why = arm_push_unused_reason(no_token) or ""
+    assert "XTNL_ARM_PUSH_TOKEN" in why and "ntfy.example.test" not in why and "/arm" not in why
     pushover = {**no_token, "XTNL_ARM_PUSH_PROVIDER": "pushover", "XTNL_ARM_PUSH_URL": "",
                 "XTNL_ARM_PUSH_TOKEN": "tok-secret-1", "XTNL_ARM_PUSH_USER": "user-1"}
-    assert arm_channel_problems(pushover) == []
-    assert not any("tok-secret-1" in p for p in arm_channel_problems({**both, "XTNL_ARM_SMTP_HOST": ""}))
-    no_push = {k: v for k, v in both.items() if "PUSH" not in k}
-    assert [("push" in p) for p in arm_channel_problems(no_push)] == [True]
-    assert len(arm_channel_problems({})) == 2
+    assert arm_channel_problems(pushover) == [] and arm_channels_in_use(pushover) == ("arm_email", "arm_push")
+    # no email: one problem, named, never a value
+    no_email = {**both, "XTNL_ARM_SMTP_HOST": ""}
+    got = arm_channel_problems(no_email)
+    assert len(got) == 1 and "email" in got[0] and not any("tok-secret-1" in p for p in got)
+    assert len(arm_channel_problems({})) == 1
     # the Oversee channels never count for the ARM
-    assert len(arm_channel_problems({"XTNL_SMTP_HOST": "smtp.example.test", "XTNL_PUSH_PROVIDER": "ntfy"})) == 2
+    oversee = {"XTNL_SMTP_HOST": "smtp.example.test", "XTNL_SMTP_FROM": "x@example.test",
+               "XTNL_ALERT_EMAIL_TO": "ops@example.test", "XTNL_PUSH_PROVIDER": "ntfy",
+               "XTNL_PUSH_URL": "https://ntfy.example.test/o"}
+    assert len(arm_channel_problems(oversee)) == 1 and arm_channels_in_use(oversee) == ("arm_email",)
+
+
+def test_a_push_set_up_but_unusable_is_told_apart_from_an_email_only_setup() -> None:
+    email = {"XTNL_ARM_SMTP_HOST": "smtp.example.test", "XTNL_ARM_SMTP_FROM": "arm@example.test",
+             "XTNL_ARM_ALERT_EMAIL_TO": "ops@example.test"}
+    assert not arm_push_misconfigured(email)                                  # email only, as intended (D8)
+    assert arm_push_misconfigured({**email, "XTNL_ARM_PUSH_PROVIDER": "ntfy",
+                                   "XTNL_ARM_PUSH_URL": "https://ntfy.example.test/arm"})   # token-less (PR4)
+    assert arm_push_misconfigured({**email, "XTNL_ARM_PUSH_PROVIDER": "pushover"})          # no token / user
+    assert not arm_push_misconfigured({**email, "XTNL_ARM_PUSH_PROVIDER": "ntfy", "XTNL_ARM_PUSH_TOKEN": "t",
+                                       "XTNL_ARM_PUSH_URL": "https://ntfy.example.test/arm"})

@@ -362,6 +362,7 @@ async def test_drain_notices_suppresses_notices_but_never_a_ping() -> None:
     await enqueue(r, body())
     async with r.db.transaction() as tx:
         await tx.write(SQL_ARM_PING_INSERT, T + 90_000, "ARM FAILED ping p-1: series", "scope series; reason x",
+                       ["arm_email", "arm_push"],
                        must=True)
     r.drain[0] = True
     res = await r.relay.tick()
@@ -386,6 +387,7 @@ async def test_a_notice_body_that_does_not_decode_is_finished_unsent() -> None:
 async def insert_ping(r: Rig, created: int = T + 90_000) -> None:
     async with r.db.transaction() as tx:
         await tx.write(SQL_ARM_PING_INSERT, created, "ARM FAILED ping p-1: series", "scope series; reason x",
+                       ["arm_email", "arm_push"],
                        must=True)
 
 
@@ -593,3 +595,75 @@ async def test_the_emulated_check_refuses_an_escalated_arm_row() -> None:
     with pytest.raises(CheckViolation):
         r.emu.add_outbox_row(kind="arm", channels=[])
 
+
+
+# ---------------------------------------------------------------------------------------------------- email only
+def email_only_relay(r: Rig) -> ArmRelay:
+    """Design section B14 as changed 2026-11-30: `arm_email` the only channel in use; the push channel object is
+    built (e.g. a token-less ntfy topic, PR4) but never installed or sent on."""
+    return ArmRelay(r.store, [r.email, r.push], renderer=SendTimeRenderer(r.md, keyring=lambda: KEY),
+                    clock_ms=r.clock, page=lambda s, t, b: r.pages.append((s, t, b)), in_use=("arm_email",))
+
+
+async def test_an_email_only_relay_drops_arm_push_from_a_row_and_never_sends_on_it() -> None:
+    r = rig()
+    r.relay = email_only_relay(r)
+    await enqueue(r, body())                                  # a row naming both channels (an earlier term)
+    res = await r.relay.tick()
+    assert res.delivered == 1 and len(r.email.sent) == 1 and r.push.sent == []
+    (row,) = r.emu.arm_rows()
+    assert row["delivered"] is True and row["sent_at"] is not None
+    assert set(r.relay.status()) == {"arm_email"}
+    assert not any("arm_push" in w for w in r.relay.warnings)
+
+
+async def test_a_row_naming_no_channel_in_use_is_finished_undeliverable() -> None:
+    r = rig()
+    r.relay = email_only_relay(r)
+    await enqueue(r, body(), channels=("arm_push",))
+    res = await r.relay.tick()
+    assert res.undeliverable == 1 and res.delivered == 0 and r.email.sent == [] and r.push.sent == []
+    (row,) = r.emu.arm_rows()
+    assert row["delivered"] is False and row["sent_at"] is not None
+    assert (await r.relay.tick()).due == 0                    # finished: never retried
+
+
+async def test_an_email_only_relay_delivers_the_ping_on_email() -> None:
+    r = rig()
+    r.relay = email_only_relay(r)
+    await insert_ping(r)
+    res = await r.relay.tick()
+    assert res.delivered == 1 and len(r.email.sent) == 1 and r.push.sent == []
+
+
+def test_in_use_must_be_a_non_empty_subset_of_the_arm_channels() -> None:
+    r = rig()
+    for bad in ((), ("email",)):
+        with pytest.raises(ValueError):
+            ArmRelay(r.store, [r.email], renderer=SendTimeRenderer(None, keyring=lambda: None), in_use=bad)
+
+
+async def test_push_in_use_but_taken_out_by_a_rotation_is_never_sent_and_its_rows_wait() -> None:
+    """Review fix (PR4 / D8): push in use this term, then a rotation leaves it disabled (e.g. the token removed): the
+    relay sends nothing on push, and the row keeps arm_push to retry at the cap, as for any credential gap."""
+    r = rig()
+    r.relay = ArmRelay(r.store, [r.email, r.push], renderer=SendTimeRenderer(r.md, keyring=lambda: KEY),
+                       clock_ms=r.clock, in_use=("arm_email", "arm_push"))
+    r.relay.replace_channels(ChannelSet((r.email,), ("arm_push",), ("ARM push channel: ntfy without "
+                                                                    "XTNL_ARM_PUSH_TOKEN is not used (design PR4)",)))
+    await enqueue(r, body())
+    await r.relay.tick()
+    assert len(r.email.sent) == 1 and r.push.sent == []
+    (row,) = r.emu.arm_rows()
+    assert row["channels"] == ["arm_push"] and row["next_attempt"] == r.clock.now + 60_000
+    assert any("XTNL_ARM_PUSH_TOKEN" in w for w in r.relay.warnings)
+
+
+def test_an_email_only_relay_reports_no_push_warning() -> None:
+    r = rig()
+    relay = ArmRelay(r.store, [r.email], renderer=SendTimeRenderer(None, keyring=lambda: None),
+                     disabled=("arm_push",), in_use=("arm_email",),
+                     issues=("mobile push disabled: XTNL_ARM_PUSH_PROVIDER is not set",
+                             "XTNL_ARM_EMAIL_HTML must be 0 or 1; using 1 (HTML part on)"))
+    assert not any("push" in w.lower() for w in relay.warnings)
+    assert any("EMAIL_HTML" in w for w in relay.warnings)          # an email note is still reported
