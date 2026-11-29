@@ -24,7 +24,10 @@ from src.db.arm_schema import REASON_PATTERN
 from src.db.pg import ConnectionSource, Row, json_dumps, json_loads, rowcount
 
 CODE_PATTERN: Final = re.compile(REASON_PATTERN.strip("^$"))
-MAX_COUNTERS: Final = 64
+MAX_COUNTERS: Final = 256
+"""A bound on the `arm_status` counters (codes and counts only). The running ARM writes about 95 (BarClock,
+tracker, notices, evaluation, budget, config installer); 64 refused every heartbeat once the full graph ran (live
+2026-11-30: "arm_status not written (ValueError)" every 5 s), so the bound keeps room for growth."""
 
 SQL_STATUS_UPSERT: Final = (
     "INSERT INTO arm_status (node, epoch, updated_at_ms, heartbeat_at_ms, leader, running, paused, pause_reason, "
