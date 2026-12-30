@@ -297,14 +297,20 @@ async def test_pg_the_core_paths_run_on_a_schema_held_at_0014() -> None:
     from src.db.epoch import bump_epoch
     from src.db.migrate import migrate
     from src.db.pg import AsyncpgConnection, init_connection
+    # A scratch DATABASE, not a schema: migration 0005 checks information_schema.columns without a schema filter,
+    # so a public.account_state migrated by an earlier test hides the column it must add (an applied migration file
+    # never changes, operations.md s12). Chaos round 1, 2026-12-31.
     admin = await asyncpg.connect(DSN)
     try:
-        await admin.execute(f"DROP SCHEMA IF EXISTS {SCRATCH} CASCADE")
-        await admin.execute(f"CREATE SCHEMA {SCRATCH}")
+        try:
+            await admin.execute(f"DROP DATABASE IF EXISTS {SCRATCH} WITH (FORCE)")
+            await admin.execute(f"CREATE DATABASE {SCRATCH}")
+        except asyncpg.exceptions.InsufficientPrivilegeError as exc:   # only a missing CREATEDB skips; else FAIL
+            pytest.skip(f"needs CREATEDB on the test server ({type(exc).__name__})")
     finally:
         await admin.close()
-    pool = await asyncpg.create_pool(DSN, min_size=1, max_size=2, init=init_connection,
-                                     server_settings={"search_path": SCRATCH})
+    scratch_dsn = DSN.rsplit("/", 1)[0] + "/" + SCRATCH
+    pool = await asyncpg.create_pool(scratch_dsn, min_size=1, max_size=2, init=init_connection)
     try:
         async with pool.acquire() as raw:
             held: list[Any] = []
@@ -325,6 +331,6 @@ async def test_pg_the_core_paths_run_on_a_schema_held_at_0014() -> None:
         await pool.close()
         admin = await asyncpg.connect(DSN)
         try:
-            await admin.execute(f"DROP SCHEMA IF EXISTS {SCRATCH} CASCADE")
+            await admin.execute(f"DROP DATABASE IF EXISTS {SCRATCH} WITH (FORCE)")
         finally:
             await admin.close()

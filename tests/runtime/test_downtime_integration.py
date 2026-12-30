@@ -1,6 +1,6 @@
 """Integration of the two downtime catch-up parts (adapters' `fetch_history`, the engine's uptime + catch-up): the
 StoneX history switches reach the adapter, the mock broker survives reconnects and scripts historic rows, a
-CLOSED history position keeps the entry this term knows, and run-local.ps1 restarts the engine after a hard exit.
+CLOSED history position keeps the entry this term knows, and run-local.ps1 restarts the engine after a hard exit or a crash.
 No network. The end-to-end scenarios are tests/e2e/test_downtime_memory.py and tests/e2e/test_downtime_pg.py."""
 from __future__ import annotations
 
@@ -112,13 +112,17 @@ def test_a_closed_history_position_without_an_entry_keeps_the_known_side_and_ent
 
 
 # ===================================================================== run-local.ps1
-def test_run_local_restarts_only_after_a_hard_exit() -> None:
+def test_run_local_restarts_after_every_exit_but_a_clean_stop() -> None:
+    """Chaos round 1 (2026-12-31): every hard exit (70-79) and every crash (1, a kill) restarts; only a clean stop
+    (0) ends the script (the configuration was checked before the loop)."""
     script = (ROOT / "deploy" / "local" / "run-local.ps1").read_text(encoding="utf-8")
     assert "[switch]$NoRestart" in script
-    m = re.search(r"\$code -lt (\d+) -or \$code -gt (\d+)", script)
-    assert m is not None
-    lo, hi = int(m.group(1)), int(m.group(2))
-    # every hard exit (and the unknown-reason default) restarts; a clean stop (0) or a refusal does not
-    assert all(lo <= c <= hi for c in EXIT_CODES.values()) and lo <= exit_code("unknown") <= hi
-    assert not lo <= 0 <= hi and not lo <= 1 <= hi and not lo <= 2 <= hi
+    assert "if ($NoRestart -or $code -eq 0) { exit $code }" in script
+    assert all(70 <= c <= 79 for c in EXIT_CODES.values()) and 70 <= exit_code("unknown") <= 79
+    assert "& $py -m src.main --check-config" in script
     assert "Start-Sleep" in script and "[Math]::Min($delay * 2, 120)" in script
+    # review C2: the restart-loop ALERT counts every restart (hard exits and crashes together, 5 in 30 min)
+    assert "$hardExits" not in script and "$restarts.Count -ge 5" in script
+    assert ("ALERT: engine restart loop: {0} restarts within 30 min ({1} hard exits 70-79, {2} crashes; "
+            "last code {3}); still restarting.") in script
+    assert "5 or more restarts (hard exits or crashes," in script

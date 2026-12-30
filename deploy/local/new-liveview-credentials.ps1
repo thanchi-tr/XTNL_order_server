@@ -21,8 +21,9 @@
 
   An existing XTNL_LIVEVIEW_DSN is kept unless -Rotate is given (then the role gets a new password). The Windows
   User environment is read once when start-xtnl.ps1 starts, so after creating or rotating restart the engine task
-  (stop-xtnl.ps1, then Start-ScheduledTask -TaskName 'XTNL engine'); until then a running live view whose
-  password was rotated has its next login refused and stops (exit 78).
+  (stop-xtnl.ps1, then the start command, which removes stop-xtnl.ps1's stop marker first:
+  Remove-Item -LiteralPath var\logs\start-xtnl.stopped -ErrorAction SilentlyContinue; Start-ScheduledTask -TaskName 'XTNL engine');
+  until then a running live view whose password was rotated has its next login refused and stops (exit 78).
 
 .EXAMPLE
   powershell -NoProfile -ExecutionPolicy Bypass -File deploy\local\new-liveview-credentials.ps1
@@ -106,5 +107,5 @@ if ($stored -and $Rotate) {
     Write-Host 'Restart the engine task so the live view starts with this login (start-xtnl.ps1 reads the Windows User environment once):'
 }
 Write-Host '  powershell -NoProfile -ExecutionPolicy Bypass -File deploy\local\stop-xtnl.ps1'
-Write-Host "  Start-ScheduledTask -TaskName 'XTNL engine'"
+Write-Host ("  Remove-Item -LiteralPath '{0}' -ErrorAction SilentlyContinue; Start-ScheduledTask -TaskName 'XTNL engine'" -f ((Join-Path $Root 'var\logs\start-xtnl.stopped') -replace "'", "''"))
 Write-Host 'Then open http://127.0.0.1:8090/ (runbook: docs\runbooks\live-view.md)'

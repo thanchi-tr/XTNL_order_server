@@ -232,8 +232,9 @@ icacls C:\xtnl\archive
 
   `S-1-3-0` is `CREATOR OWNER`. Run the `local.env` line again whenever `local.env` is created anew (a new file
   inherits only the checkout's three entries). After the lock-down, start the engine as `xtnl` once
-  (`Start-ScheduledTask 'XTNL engine'`, then `deploy\local\status-xtnl.ps1`): the engine, the API and the live view
-  must still start.
+  (`Remove-Item -LiteralPath var\logs\start-xtnl.stopped -ErrorAction SilentlyContinue; Start-ScheduledTask -TaskName 'XTNL engine'`,
+  then `deploy\local\status-xtnl.ps1`; the start removes a stop marker `stop-xtnl.ps1` left): the engine, the API
+  and the live view must still start.
 
 ### 4. The backup account's User variables (as `xtnl-backup`)
 
@@ -335,7 +336,8 @@ line and its comment):
 XTNL_ARCHIVE_DIR=C:\xtnl\archive
 ```
 
-Then restart the engine (`deploy\local\stop-xtnl.ps1`, then `Start-ScheduledTask 'XTNL engine'`). How it is used:
+Then restart the engine (`deploy\local\stop-xtnl.ps1`, then
+`Remove-Item -LiteralPath var\logs\start-xtnl.stopped -ErrorAction SilentlyContinue; Start-ScheduledTask -TaskName 'XTNL engine'`). How it is used:
 the leader's lifecycle task (after it becomes leader, then every 6 h) writes
 `C:\xtnl\archive\<table>\<partition>.jsonl.gz` and a `.sha256` sidecar for each `event_log`,
 `account_snapshots`, `events_dlq_history` and `notification_outbox` partition whose month ended more than 90 days

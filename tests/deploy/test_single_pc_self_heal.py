@@ -70,7 +70,7 @@ def test_failed_attempts_and_restart_loops_log_alert_lines() -> None:
     assert "ALERT: the engine has not run for" in start and "AddMinutes(60)" in start
     assert "ALERT: configuration refused (exit 78" in start
     run_local = "\n".join(_code_lines(_script("run-local.ps1")))
-    assert "ALERT: engine restart loop" in run_local and "$hardExits.Count -ge 5" in run_local
+    assert "ALERT: engine restart loop" in run_local and "$restarts.Count -ge 5" in run_local
     runbook = (ROOT / "docs" / "runbooks" / "single-pc-autostart.md").read_text(encoding="utf-8")
     for needle in ("ALERT:", "SAFE_HOLD on this PC", "system.single-pc-auto-resume", "XTNL_SINGLE_PC=1",
                    "engine not recording on the single PC", "SAFE_HOLD auto-resume stopped"):
@@ -92,3 +92,13 @@ def test_rules_name_the_single_pc_deviation() -> None:
     assert "**Single-PC deviation**" in ops and "XTNL_SINGLE_PC=1" in ops
     assert "**Self-healing start**" in ops
     assert "**Single-PC exception**" in ops and "DirectChannelPager" in ops    # §2: critical pages without a leader
+
+
+def test_runbook_and_rules_state_the_30_s_hard_check_persistence() -> None:
+    """Final review (chaos rounds): the cool-down restarts only after a hard check keeps failing 30 s
+    (single_pc.HARD_CHECK_PERSIST_MS); the runbook said every failing check restarted it."""
+    from src.runtime.single_pc import HARD_CHECK_PERSIST_MS
+    assert HARD_CHECK_PERSIST_MS == 30_000
+    runbook = (ROOT / "docs" / "runbooks" / "single-pc-autostart.md").read_text(encoding="utf-8")
+    assert "A hard check that keeps failing for 30 s restarts the cool-down" in runbook
+    assert "A failing hard check restarts the cool-down." not in runbook

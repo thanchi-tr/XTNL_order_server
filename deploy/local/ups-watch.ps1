@@ -24,7 +24,10 @@
       and runs `shutdown /s /t -ShutdownDelayS` (60 s). The runtime is the main trigger: the charge a UPS reports
       is often non-linear, so the charge threshold is set high as a backstop. A value of 0 turns that trigger off.
     * mains back before the shutdown was issued: no shutdown; if the engine task was running before this script
-      stopped it, `Start-ScheduledTask 'XTNL engine'` starts it again (its compose up brings the containers back).
+      stopped it, `Start-ScheduledTask 'XTNL engine'` starts it again (its compose up brings the containers back),
+      after removing the stop marker var\logs\start-xtnl.stopped that stop-xtnl.ps1 wrote. If it was not running,
+      a marker this stop wrote is removed too unless one was there before (a deliberate stop keeps holding), so
+      the task's 5-min watchdog trigger starts the engine as it would have without the UPS episode.
       After a battery reading, mains counts as back only after two mains readings in a row ($AbortAfterReadings),
       5 s apart, as in the countdown below (in the main loop and in the re-check right after the stop): one odd
       reading must not restart a stopped engine only for the next poll to drain it again out of the remaining
@@ -68,6 +71,9 @@ $ErrorActionPreference = 'Stop'
 $Root = (Resolve-Path (Join-Path $PSScriptRoot '..\..')).Path
 $LogDir = Join-Path $Root 'var\logs'
 $PidFile = Join-Path $LogDir 'start-xtnl.pid'
+# stop-xtnl.ps1 writes it (start-xtnl.ps1 then does not start until the next log-on or a start command); the
+# mains-back restart removes it first.
+$StopMarker = Join-Path $LogDir 'start-xtnl.stopped'
 $StopScript = Join-Path $PSScriptRoot 'stop-xtnl.ps1'
 $PsExe = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
 $ShutdownExe = Join-Path $env:SystemRoot 'System32\shutdown.exe'
@@ -250,20 +256,27 @@ function Wait-ShutdownCountdown {
     return $false
 }
 
+# The stop marker stop-xtnl.ps1 wrote during this episode; $true when it was there and is gone now.
+function Remove-StopMarker {
+    if (-not (Test-Path -LiteralPath $StopMarker)) { return $false }
+    try { Remove-Item -LiteralPath $StopMarker -Force -ErrorAction Stop; return $true } catch { return $false }
+}
+
 function Start-EngineTask {
     try {
         $task = Get-ScheduledTask -TaskName $TaskName -ErrorAction Stop
         if ($task.State -eq 'Disabled') { Write-Log "the '$TaskName' task is disabled: not started; start the engine yourself"; return }
+        [void](Remove-StopMarker)
         Start-ScheduledTask -TaskName $TaskName
-        Write-Log "started the '$TaskName' task again (its compose up brings the containers back)"
+        Write-Log "started the '$TaskName' task again (stop marker removed; its compose up brings the containers back)"
     } catch {
-        Write-Log ("ALERT: could not start the '{0}' task ({1}); start it yourself: Start-ScheduledTask -TaskName '{0}'" -f $TaskName, $_.Exception.GetType().Name)
+        Write-Log ("ALERT: could not start the '{0}' task ({1}); start it yourself: Remove-Item -LiteralPath '{2}' -ErrorAction SilentlyContinue; Start-ScheduledTask -TaskName '{0}'" -f $TaskName, $_.Exception.GetType().Name, ($StopMarker -replace "'", "''"))
     }
 }
 
 # ------------------------------------------------------------------------------------------------ state machine
 $script:S = @{ Mode = 'unknown'; NoBatteryLogged = $false; ErrorLogged = $false; NoReadingLogged = $false
-               Stopped = $false; WasRunning = $false; DryRunLogged = $false; NoShutdownLogged = $false
+               Stopped = $false; WasRunning = $false; MarkerBefore = $false; DryRunLogged = $false; NoShutdownLogged = $false
                LastBatteryLog = [DateTime]::MinValue }
 
 function Step-OnMains($P) {
@@ -271,11 +284,17 @@ function Step-OnMains($P) {
     if ($script:S.Mode -ne 'mains' -and $script:S.Mode -ne 'battery') { Write-Log ('on mains power (' + (Format-Power $P) + ')') }
     if ($script:S.Stopped) {
         if ($script:S.WasRunning) { Start-EngineTask }
-        else { Write-Log 'the engine was not running before the stop: not starting it' }
+        elseif ($script:S.MarkerBefore) { Write-Log 'the engine was stopped on purpose before this stop (stop marker): not starting it' }
+        else {
+            # the marker is this episode's: remove it so the task's watchdog trigger runs as before the UPS stop
+            if (Remove-StopMarker) { Write-Log "the engine was not running before the stop: not starting it; this stop's marker removed (the task's 5-min watchdog trigger may start it)" }
+            else { Write-Log 'the engine was not running before the stop: not starting it' }
+        }
     }
     $script:S.Mode = 'mains'
     $script:S.Stopped = $false
     $script:S.WasRunning = $false
+    $script:S.MarkerBefore = $false
     $script:S.DryRunLogged = $false
     $script:S.NoShutdownLogged = $false
     $script:S.NoReadingLogged = $false
@@ -311,6 +330,7 @@ function Step-OnBattery($P) {
 
     if (-not $script:S.Stopped) {
         $script:S.WasRunning = Test-EngineRunning
+        $script:S.MarkerBefore = Test-Path -LiteralPath $StopMarker
         Write-Log ('ALERT: UPS battery low ({0}): running stop-xtnl.ps1 -Containers{1}' -f (Format-Power $P),
                    $(if ($NoShutdown) { '' } else { (', then shutdown /s /t {0}' -f $ShutdownDelayS) }))
         $code = Invoke-StopXtnl

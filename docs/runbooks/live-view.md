@@ -45,11 +45,13 @@ XTNL_MIGRATIONS_ACCEPTED_UPTO=21
 ```
 
 This also applies 0015-0020 (the market-data / ARM schema); `XTNL_MD_ENABLED` and `XTNL_ARM_ENABLED` stay 0, so
-nothing of the ARM runs. Then restart the engine task so step 6 of `start-xtnl.ps1` applies them:
+nothing of the ARM runs. Then restart the engine task so step 6 of `start-xtnl.ps1` applies them (the start
+line removes the stop marker `stop-xtnl.ps1` writes, or the start is held: single-pc-autostart.md "Start, stop,
+status"):
 
 ```
 powershell -NoProfile -ExecutionPolicy Bypass -File deploy\local\stop-xtnl.ps1
-Start-ScheduledTask -TaskName 'XTNL engine'
+Remove-Item -LiteralPath var\logs\start-xtnl.stopped -ErrorAction SilentlyContinue; Start-ScheduledTask -TaskName 'XTNL engine'
 ```
 
 The log shows the `[migrate]` lines; nothing is held back below 21 any more.
@@ -72,7 +74,7 @@ not run yet.
 
 ```
 powershell -NoProfile -ExecutionPolicy Bypass -File deploy\local\stop-xtnl.ps1
-Start-ScheduledTask -TaskName 'XTNL engine'
+Remove-Item -LiteralPath var\logs\start-xtnl.stopped -ErrorAction SilentlyContinue; Start-ScheduledTask -TaskName 'XTNL engine'
 ```
 
 The log then says `live view enabled (XTNL_LIVEVIEW_DSN is set): http://127.0.0.1:8090/ ...` and, once the engine
@@ -124,7 +126,7 @@ after 5 s, doubling to 5 min.
 ```
 powershell -NoProfile -ExecutionPolicy Bypass -File deploy\local\new-liveview-credentials.ps1 -Rotate
 powershell -NoProfile -ExecutionPolicy Bypass -File deploy\local\stop-xtnl.ps1
-Start-ScheduledTask -TaskName 'XTNL engine'
+Remove-Item -LiteralPath var\logs\start-xtnl.stopped -ErrorAction SilentlyContinue; Start-ScheduledTask -TaskName 'XTNL engine'
 ```
 
 Always restart after `-Rotate`: the running live view still holds the old DSN, and its next login is refused (exit
@@ -145,7 +147,7 @@ The role can stay: it is NOLOGIN until step 2 and can only read the `lv_` views.
   ```
   [Environment]::SetEnvironmentVariable('XTNL_LIVEVIEW_DSN', $null, 'User')
   powershell -NoProfile -ExecutionPolicy Bypass -File deploy\local\stop-xtnl.ps1
-  Start-ScheduledTask -TaskName 'XTNL engine'
+  Remove-Item -LiteralPath var\logs\start-xtnl.stopped -ErrorAction SilentlyContinue; Start-ScheduledTask -TaskName 'XTNL engine'
   ```
   The log then says `live view disabled: XTNL_LIVEVIEW_DSN is not set ...`. To also take the login away:
   ```

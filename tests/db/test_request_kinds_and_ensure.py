@@ -70,22 +70,24 @@ async def test_sixty_unhandled_requests_never_hide_a_reset_task_on_postgres() ->
     try:
         async with source.acquire() as conn:
             await migrate(conn)
-            tr = conn.transaction()
+            # the wrapper (src.db.pg.AsyncpgConnection) exposes no transaction(): use the raw asyncpg connection
+            raw = getattr(conn, "_raw", conn)
+            tr = raw.transaction()
             await tr.start()
             try:
                 # test-only kind list: widen the CHECK inside this transaction (rolled back below)
-                await conn.execute("ALTER TABLE operator_requests DROP CONSTRAINT operator_requests_kind_check")
-                await conn.execute(
+                await raw.execute("ALTER TABLE operator_requests DROP CONSTRAINT operator_requests_kind_check")
+                await raw.execute(
                     "ALTER TABLE operator_requests ADD CONSTRAINT operator_requests_kind_check CHECK (kind IN "
-                    "('reset_task', 'release_account', 'refresh_cash_flows', 'arm_disarm'))")
-                audit = await conn.fetchval(
+                    "('reset_task', 'release_account', 'refresh_cash_flows', 'arm_disarm')) NOT VALID")   # rows of earlier tests
+                audit = await raw.fetchval(
                     "INSERT INTO operator_audit (command, target, operator, reason, outcome, epoch) "
                     "VALUES ('test.s10', 'x', 'tester', 'S10 kind filter test', 'applied', 424242) RETURNING audit_id")
                 for i in range(60):
-                    await conn.execute(
+                    await raw.execute(
                         "INSERT INTO operator_requests (kind, target, audit_id, requested_epoch) "
                         "VALUES ('arm_disarm', $1, $2, 424242)", f"P{i}", audit)
-                await conn.execute(
+                await raw.execute(
                     "INSERT INTO operator_requests (kind, target, audit_id, requested_epoch) "
                     "VALUES ('reset_task', 'risksweep', $1, 424242)", audit)
                 # the session's own port on this connection (inside the transaction): the real parameter passing

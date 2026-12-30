@@ -5,6 +5,13 @@
   SM4 BACKOFF, sits in AUTH_FAILED or waits for SM8 READY / LEADER_INIT it marks itself exempt
   (`ctx.exempt(reason)` / `ctx.set_exempt(reason)`) and is neither restarted nor counted as a death.
   A stale stamp pages and restarts that task; it never kills the process.
+  Only time the event loop was available counts in a stamp's age: when a poll runs late (the loop stalled, e.g. a
+  busy PC), the time beyond the poll interval is added to every running task's stamp (capped at now) before the
+  stale checks, with one WARNING line (no page, no restart, no exit). A task that hangs while the loop runs on
+  schedule is still detected after its maximum stamp age. A task's first stall since its last stamp is taken off
+  in full (one long freeze, e.g. a PC sleep, then ends on the lease fence with its own label); further stalls
+  before it stamps again are bounded (`STALL_CREDIT_MAX_S` in all, or its maximum stamp age if longer): a task
+  that itself blocks the loop again and again and never stamps is still detected within that much more time.
 * More than N deaths in 10 min opens a per-task circuit: no more restarts, quarantine the input it was
   processing, page critical, report `degraded: <task>`. The circuit half-opens for one retry every
   10 min and closes after a clean run; an audited operator `reset_task()` closes it at once.
@@ -36,6 +43,13 @@ log = logging.getLogger(__name__)
 DEATH_WINDOW_S: Final = 600.0
 HALF_OPEN_AFTER_S: Final = 600.0
 LOOP_LAG_ALERT_S: Final = 0.1
+# A loop stall shorter than this is still taken off the stamp ages, silently: the normal few-ms lateness of every
+# poll would otherwise log twice a second.
+STALL_LOG_S: Final = 1.0
+# The most loop-stall time forgiven to one task between two of its stamps (or its maximum stamp age, if longer).
+# Longer than any stall the single-PC loop watchdog (10 s, exit 79) lets through; a task that blocks the loop
+# itself and never stamps is detected at most this much later than its maximum age (final review, chaos rounds).
+STALL_CREDIT_MAX_S: Final = 30.0
 
 
 class Pager(Protocol):
@@ -56,12 +70,14 @@ class TaskContext:
         self.name = name
         self._clock = clock
         self.last_stamp = clock()
+        self.stall_credit = 0.0                    # loop-stall time added to last_stamp since the last stamp()
         self._exempt_depth = 0
         self.exempt_reason: str | None = None
         self._standing_exempt: str | None = None
 
     def stamp(self) -> None:
         self.last_stamp = self._clock()
+        self.stall_credit = 0.0
 
     @property
     def exempt(self) -> bool:
@@ -138,6 +154,7 @@ class TaskSupervisor:
         self._pager: Pager = pager or LogPager()
         self._audit = audit or (lambda op, name, who: log.warning("AUDIT %s %s by %s", op, name, who))
         self._poll = poll_interval_s
+        self._last_poll: float | None = None       # same clock as the stamps; None until the first poll
         self._zombies: set[asyncio.Task[None]] = set()
         self._stopping = False
 
@@ -196,6 +213,7 @@ class TaskSupervisor:
         if self._stopping:
             return
         now = self._clock()
+        self._rebase_after_stall(now)
         for rt in self._rt.values():
             task = rt.task
             if task is not None and task.done():
@@ -223,6 +241,31 @@ class TaskSupervisor:
                     rt.next_half_open = None
                     log.warning("task %s circuit half-open: one retry", rt.spec.name)
                     self._spawn(rt)
+
+    def _rebase_after_stall(self, now: float) -> None:
+        """Take a loop stall off every running task's stamp age (operations.md §3: a stale stamp never kills the
+        process). The stall is the time since the last poll beyond the poll interval: while the loop was blocked no
+        task could stamp, so that time is no evidence of a dead task."""
+        last, self._last_poll = self._last_poll, now
+        if last is None:
+            return
+        stall = max(0.0, now - last - self._poll)
+        if stall <= 0.0:
+            return
+        for rt in self._rt.values():
+            ctx = rt.ctx
+            if rt.task is not None and not rt.task.done() and ctx is not None:
+                if ctx.stall_credit == 0.0:
+                    add = stall            # the first stall since its stamp: in full (chaos re-check, PC sleep)
+                else:
+                    room = max(STALL_CREDIT_MAX_S, rt.spec.max_stamp_age_s) - ctx.stall_credit
+                    add = min(stall, max(0.0, room))
+                if add > 0.0:
+                    moved = min(now, ctx.last_stamp + add)
+                    ctx.stall_credit += max(0.0, moved - ctx.last_stamp)
+                    ctx.last_stamp = moved
+        if stall >= STALL_LOG_S:
+            log.warning("stale-stamp ages rebased: loop stalled %.1f s", stall)
 
     @staticmethod
     def _describe(task: asyncio.Task[None]) -> str:

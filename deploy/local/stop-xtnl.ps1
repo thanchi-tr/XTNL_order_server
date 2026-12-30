@@ -11,6 +11,9 @@
   Stop-Process); the kill-on-close job ends the engine with it and the next start-up catch-up re-reads what
   changed. The containers keep running unless -Containers is given (`docker compose --profile md stop`, data
   kept; the profile makes it stop redis-md, the market-data store, too).
+  First it writes the stop marker var\logs\start-xtnl.stopped (the stop time), so the stop holds: the task's 5-min
+  watchdog trigger runs start-xtnl.ps1, which logs one line and exits 0 while the marker is newer than the
+  current log-on. The next log-on or the runbook's start command (it removes the marker) starts the engine again.
   Phase 1 never sends orders. Runbook: docs/runbooks/single-pc-autostart.md.
 
 .EXAMPLE
@@ -22,7 +25,10 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 $Root = (Resolve-Path (Join-Path $PSScriptRoot '..\..')).Path
-$PidFile = Join-Path $Root 'var\logs\start-xtnl.pid'
+$LogDir = Join-Path $Root 'var\logs'
+$PidFile = Join-Path $LogDir 'start-xtnl.pid'
+# Read by start-xtnl.ps1 (step 1b): a deliberate stop holds until the next log-on or the start command.
+$StopMarker = Join-Path $LogDir 'start-xtnl.stopped'
 $Helper = Join-Path $PSScriptRoot 'send-ctrl-c.ps1'
 $ComposeFile = Join-Path $Root 'deploy\local\docker-compose.local.yml'
 $PsExe = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
@@ -37,6 +43,18 @@ function Get-StartXtnl {
     # Only a PowerShell running start-xtnl.ps1 counts (a stale pid file may name a reused PID).
     if ($null -eq $proc -or $proc.Name -ne 'powershell.exe' -or $proc.CommandLine -notmatch 'start-xtnl\.ps1') { return $null }
     return $id
+}
+
+# The marker first: a watchdog start during the drain then holds too.
+# A marker that cannot be written (file locked by OneDrive / antivirus, read-only) never stops the stop itself.
+try {
+    New-Item -ItemType Directory -Force -Path $LogDir | Out-Null
+    $Utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+    [System.IO.File]::WriteAllText($StopMarker, (Get-Date).ToString('o') + "`r`n", $Utf8NoBom)
+    Write-Host "stop marker written ($StopMarker): the engine stays stopped until the next log-on or the start command:"
+    Write-Host ("  Remove-Item -LiteralPath '{0}' -ErrorAction SilentlyContinue; Start-ScheduledTask -TaskName '{1}'" -f ($StopMarker -replace "'", "''"), $TaskName)
+} catch {
+    Write-Host ("stop marker not written ({0}): stopping anyway; the 5-min watchdog trigger may start the engine again" -f $_.Exception.GetType().Name)
 }
 
 $target = Get-StartXtnl

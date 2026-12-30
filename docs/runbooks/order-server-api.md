@@ -102,9 +102,12 @@ certificate).
 
 ## 2. Start the API (restart the engine task)
 
+The start line removes the stop marker `stop-xtnl.ps1` writes first; without that the start is held
+(single-pc-autostart.md "Start, stop, status").
+
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File deploy\local\stop-xtnl.ps1
-Start-ScheduledTask -TaskName 'XTNL engine'
+Remove-Item -LiteralPath var\logs\start-xtnl.stopped -ErrorAction SilentlyContinue; Start-ScheduledTask -TaskName 'XTNL engine'
 ```
 
 The daily log `var\logs\xtnl-<yyyy-MM-dd>.log` then shows `order-server API enabled` and `[api]` lines, among
@@ -237,7 +240,7 @@ Close everything again, in this order:
    ```powershell
    [Environment]::SetEnvironmentVariable('XTNL_API_SECRET', $null, 'User')
    powershell -NoProfile -ExecutionPolicy Bypass -File deploy\local\stop-xtnl.ps1
-   Start-ScheduledTask -TaskName 'XTNL engine'
+   Remove-Item -LiteralPath var\logs\start-xtnl.stopped -ErrorAction SilentlyContinue; Start-ScheduledTask -TaskName 'XTNL engine'
    ```
 
 4. Delete the certificate and key: `Remove-Item -Recurse var\api-tls`

@@ -285,13 +285,34 @@ async def test_failing_hard_checks_never_resume_and_restart_the_cooldown() -> No
         assert store.resumes == [], failing
     w.probe_kw = {}
     await run_for(c, w, 200)
-    w.probe_kw = {"pg_writable": False}                # a failure inside the cool-down restarts it
-    await run_for(c, w, 30)
+    w.probe_kw = {"pg_writable": False}                # a failure lasting 30 s or more restarts the cool-down
+    await run_for(c, w, 60)
     w.probe_kw = {}
     await run_for(c, w, 200)
     assert store.resumes == []
     await run_for(c, w, 120)
     assert len(store.resumes) == 1
+
+
+async def test_short_hard_check_blips_pause_but_never_restart_the_cooldown() -> None:
+    """Chaos round 1 (live 2026-12-18): on the busy PC a probe fails for a few seconds every couple of minutes. A
+    failure shorter than 30 s (operations.md §4 persistence) only pauses the resume: the 300 s cool-down still ends
+    and the hold is resumed in a passing moment, never while a check fails. (Before: every blip restarted the
+    cool-down and the hold never ended.)"""
+    w = World(cluster=held())
+    store = FakeStore(w)
+    c = controller(w, settings=ON, store=store)
+    await c.startup()
+    elapsed = 0
+    failing_at_resume: dict[str, object] | None = None
+    while not store.resumes and elapsed < 1800:
+        w.probe_kw = {"redis_writable": False} if elapsed % 120 >= 100 else {}    # a 20 s blip every 2 min
+        await run_for(c, w, 10)
+        elapsed += 10
+        if store.resumes:
+            failing_at_resume = dict(w.probe_kw)
+    assert len(store.resumes) == 1 and store.resumes[0][1]["cooldown_s"] == 300
+    assert failing_at_resume == {} and elapsed <= 300 + 120
 
 
 async def test_a_failed_resume_is_retried_and_never_raises() -> None:

@@ -165,7 +165,8 @@ backup job ---------------------------------------------------> Healthchecks.io 
 - **Token rotation.** Both ends read the token only at start, so the `_NEXT` steps in `deadman-alert.md`, which are written for `aws-sm`, need restarts here:
   1. Add `XTNL_RECEIVER_TOKEN_NEXT` on the VPS and restart the receiver.
   2. Change the Windows User variable.
-  3. Run `stop-xtnl.ps1`, then `Start-ScheduledTask 'XTNL engine'`.
+  3. Run `stop-xtnl.ps1`, then the start command, which removes its stop marker first:
+     `Remove-Item -LiteralPath var\logs\start-xtnl.stopped -ErrorAction SilentlyContinue; Start-ScheduledTask -TaskName 'XTNL engine'`.
   4. Promote the new token on the receiver and restart it again.
 
 **Healthchecks.io can never be the "receiver acknowledges" signal P4 needs.** It answers 200 without evaluating anything.
@@ -463,7 +464,7 @@ On the old desktop:
 |---|---|---|
 | **Power cut** | The UPS carries it, probably 60 min or more (est.). At the runtime threshold PowerPanel runs `stop-xtnl.ps1`, then shuts down and cuts output. The receiver pages on silence | Nothing while it lasts. When mains returns, the BIOS powers on, autologon runs and the task starts. Check `status-xtnl.ps1` and that `catchup show` is complete. If the box stays off, RTC wake brings it back within a day; Wake-on-LAN or the smart plug is faster |
 | **Internet outage** | 4G takes over in about 10 s. If both links fail, broker streams drop, beats stop and the receiver pages | Wait. On reconnect the engine resyncs and catches up. A restart while on 4G may wait for the clock check (until W11) |
-| **Unplanned restart or crash** | `run-local.ps1` restarts a hard exit (codes 70–79). The open term closes as `lost`, and the startup catch-up runs | `status-xtnl.ps1`, and look at the last `ALERT:` / `PAGE[critical]` lines |
+| **Unplanned restart or crash** | `run-local.ps1` restarts the engine after every exit but a clean stop (0): hard exits 70–79 and crashes; 5 restarts within 30 min log `ALERT: engine restart loop`. The open term closes as `lost`, and the startup catch-up runs | `status-xtnl.ps1`, and look at the last `ALERT:` / `PAGE[critical]` lines |
 | **Hung Windows or BitLocker recovery screen** | Beats stop and the receiver pages | vPro: AMT remote screen over the Tailscale subnet router. Otherwise power-cycle with the smart plug. For BitLocker recovery, someone at the box types the recovery key |
 | **Disk failure** | The box is down and the receiver pages | Swap in the spare or a new SSD. Rebuild per §4, restore per §3.2 (new etcd token, `epoch adopt`, approver call). Data loss: up to 24 h of audit rows with option A, about 60 s with option B. Broker history comes back through catch-up |
 | **Theft or fire** | The box is gone. The backups are off-site, encrypted and locked, and the box never held the decryption key | **Rotate at once:** StoneX read-only credentials, `XTNL_DEADMAN_TOKEN` and the receiver token, the B2 key, the API secret, the Healthchecks.io URLs (check A's `XTNL_HEARTBEAT_COPY_URL` and check C's), the engine's alert channel credentials (`XTNL_PUSH_TOKEN` / `XTNL_PUSH_USER`, `XTNL_SMTP_USERNAME` / `XTNL_SMTP_PASSWORD` or `XTNL_SES_*`, and `XTNL_ARM_PUSH_*` / `XTNL_ARM_SMTP_*` / `XTNL_ARM_SES_*` when the ARM is on). The VPS receiver uses its own Pushover token and relay login, so the theft cannot silence it. Remove the node from Tailscale. Rebuild on the spare and tag it `tag:xtnl-home` (§4.10) |

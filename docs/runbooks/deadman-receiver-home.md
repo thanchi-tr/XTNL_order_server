@@ -236,7 +236,9 @@ Remove-Variable t
 
 - Leave `XTNL_HEARTBEAT_COPY_TOKEN` unset: it would be sent to Healthchecks.io. The start-up warning about it is
   harmless here.
-- Restart the engine to read them: `deploy\local\stop-xtnl.ps1`, then `Start-ScheduledTask 'XTNL engine'`.
+- Restart the engine to read them: `deploy\local\stop-xtnl.ps1`, then the start command, which removes the
+  stop marker `stop-xtnl.ps1` writes first (single-pc-autostart.md "Start, stop, status"):
+  `Remove-Item -LiteralPath var\logs\start-xtnl.stopped -ErrorAction SilentlyContinue; Start-ScheduledTask -TaskName 'XTNL engine'`.
 
 ## Checks
 
@@ -298,7 +300,8 @@ Run all of it once after the install, and again after any rebuild.
    shows `last beat N s ago from <node> epoch <e>`.
 2. **Silence page:** run `deploy\local\stop-xtnl.ps1`. Pushover and email both page `no heartbeat for N s`
    within about 60-75 s; Healthchecks.io check A follows after about 3-4 minutes. Start the task again
-   (`Start-ScheduledTask 'XTNL engine'`): a `resolved:` notice follows the first beat.
+   (`Remove-Item -LiteralPath var\logs\start-xtnl.stopped -ErrorAction SilentlyContinue; Start-ScheduledTask -TaskName 'XTNL engine'`):
+   a `resolved:` notice follows the first beat.
 3. **House dark:** unplug the home internet link (or the PC). The VPS still pages on both channels: that proves
    the channels do not depend on the house.
 4. **Receiver down:** `sudo systemctl stop xtnl-deadman-receiver`. Within a minute the timer sends check B's
@@ -323,7 +326,8 @@ in this order (the receiver first; never change the engine first, or every beat 
 1. VPS: add `XTNL_RECEIVER_TOKEN_NEXT=<new>` to `/etc/xtnl/deadman-receiver.env` (keep `XTNL_RECEIVER_TOKEN=<old>`),
    then `sudo systemctl restart xtnl-deadman-receiver`. Both tokens are now accepted.
 2. Home PC: change the Windows User variable `XTNL_DEADMAN_TOKEN` to `<new>` (the prompt above).
-3. Home PC: run `deploy\local\stop-xtnl.ps1`, then `Start-ScheduledTask 'XTNL engine'`. The receiver journal
+3. Home PC: run `deploy\local\stop-xtnl.ps1`, then
+   `Remove-Item -LiteralPath var\logs\start-xtnl.stopped -ErrorAction SilentlyContinue; Start-ScheduledTask -TaskName 'XTNL engine'`. The receiver journal
    shows `authenticated with the next token`. Then, as in End-to-end step 1, note the time on the VPS, wait 1
    minute and count from it (a 401 probe run shortly before would otherwise count):
    `sudo journalctl -u xtnl-deadman-receiver --since "$t" | grep -c 'wrong bearer token'` prints 0.

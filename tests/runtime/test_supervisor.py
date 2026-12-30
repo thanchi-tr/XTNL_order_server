@@ -3,7 +3,10 @@ critical hard exit; LoopWatchdog and sd_notify (operations.md §3)."""
 from __future__ import annotations
 
 import asyncio
+import logging
 from dataclasses import dataclass, field
+
+import pytest
 
 from src.runtime.sdnotify import SdNotifier
 from src.runtime.supervisor import LoopWatchdog, TaskContext, TaskSpec, TaskSupervisor
@@ -190,6 +193,130 @@ async def test_critical_task_death_hard_exits() -> None:
     await s.stop_all()
 
 
+LINK = "lease-keeper-link"
+
+
+async def stamps_once(ctx: TaskContext) -> None:
+    """Alive but unable to stamp while the (fake) loop is stalled: it never gets another turn on its own."""
+    ctx.stamp()
+    await asyncio.Event().wait()
+
+
+def poll_on_schedule(s: TaskSupervisor, clk: FakeClock, seconds: float, interval: float = 0.5) -> None:
+    for _ in range(round(seconds / interval)):
+        clk.advance(interval)
+        s.poll()
+
+
+async def test_a_loop_stall_never_kills_a_critical_task(caplog: pytest.LogCaptureFixture) -> None:
+    """F1 (live, Dec 2026: 66 hard exits 'critical_task: lease-keeper-link: stale stamp (3-8 s)'). Before: a 4 s
+    event-loop stall made the 3 s link stamp look stale on the next poll and the process hard-exited (code 78)."""
+    s, clk, exits, pages, _ = sup(TaskSpec(LINK, stamps_once, max_stamp_age_s=3.0, critical=True),
+                                  TaskSpec("other", stamps_once, max_stamp_age_s=3.0))
+    s.start()
+    await settle()
+    s.poll()                                       # baseline poll at t=0
+    poll_on_schedule(s, clk, 1.0)
+    clk.advance(4.0)                               # the loop was blocked: no task could stamp, no poll ran
+    with caplog.at_level(logging.WARNING, logger="src.runtime.supervisor"):
+        s.poll()
+    assert exits.reasons == [] and pages.items == []
+    assert s.running(LINK) and s.running("other") and s.restarts("other") == 0
+    rebased = [r for r in caplog.records if "stale-stamp ages rebased" in r.getMessage()]
+    assert len(rebased) == 1 and rebased[0].levelno == logging.WARNING and "3.5 s" in rebased[0].getMessage()
+    # Only the time the loop was available counts: 1.5 s before the stall (incl. its 0.5 s poll slot), then 1.5 s
+    # on schedule is 3.0 s = not yet stale ...
+    poll_on_schedule(s, clk, 1.5)
+    assert exits.reasons == [] and pages.items == []
+    # ... but a task that keeps not stamping while the loop runs is still caught: the link hard-exits as before.
+    poll_on_schedule(s, clk, 0.5)
+    assert exits.reasons and exits.reasons[0].startswith(f"critical_task: {LINK}: stale stamp")
+    assert [p[1] for p in pages.items] == [f"task {LINK} stale", "task other stale"]
+    await s.stop_all()
+
+
+async def test_a_task_that_hangs_while_the_loop_runs_is_still_detected_after_its_max_age() -> None:
+    s, clk, exits, pages, _ = sup(TaskSpec(LINK, stamps_once, max_stamp_age_s=3.0, critical=True),
+                                  TaskSpec("feed", stamps_once, max_stamp_age_s=5.0))
+    s.start()
+    await settle()
+    s.poll()
+    poll_on_schedule(s, clk, 3.0)
+    assert exits.reasons == []                     # exactly 3.0 s: not yet over the max
+    poll_on_schedule(s, clk, 0.5)
+    assert exits.reasons and exits.reasons[0] == f"critical_task: {LINK}: stale stamp (3.5 s)"
+    poll_on_schedule(s, clk, 1.5)
+    assert pages.items == [("high", f"task {LINK} stale", "no liveness stamp for 3.5 s (max 3.0 s); restarting")]
+    poll_on_schedule(s, clk, 0.5)
+    assert [p[1] for p in pages.items] == [f"task {LINK} stale", "task feed stale"]
+    assert "5.5 s" in pages.items[-1][2]
+    await s.stop_all()
+
+
+async def test_the_stall_credit_is_capped_at_now_and_small_lateness_is_silent(
+        caplog: pytest.LogCaptureFixture) -> None:
+    s, clk, exits, pages, _ = sup(TaskSpec("t", stamps_once, max_stamp_age_s=3.0))
+    s.start()
+    await settle()
+    s.poll()                                       # t=0
+    clk.advance(1.0)
+    ctx = s.context("t")
+    assert ctx is not None
+    ctx.stamp()                                    # stamped at t=1, inside the stall window
+    clk.advance(3.0)
+    with caplog.at_level(logging.WARNING, logger="src.runtime.supervisor"):
+        s.poll()                                   # t=4: stall 3.5 s, 1 + 3.5 > now -> capped at 4
+    assert ctx.last_stamp == 4.0
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger="src.runtime.supervisor"):
+        for _ in range(4):
+            clk.advance(0.6)                       # a few 100 ms late each time: taken off silently
+            s.poll()
+    assert ctx.last_stamp == pytest.approx(4.4) and "rebased" not in caplog.text
+    assert exits.reasons == [] and pages.items == []
+    await s.stop_all()
+
+
+async def test_a_task_that_keeps_stalling_the_loop_itself_is_caught_once_its_credit_is_used() -> None:
+    """Final review (chaos rounds): every late poll forgave every task, so a task that itself blocks the loop ~8 s
+    again and again and never stamps aged only 0.5 s per poll. The credit is now bounded between two of its stamps
+    (STALL_CREDIT_MAX_S, 30 s): it is caught after about max age + 30 s, and a task that stamps keeps its credit."""
+    from src.runtime.supervisor import STALL_CREDIT_MAX_S
+    assert STALL_CREDIT_MAX_S == 30.0
+    s, clk, exits, pages, _ = sup(TaskSpec("blocker", stamps_once, max_stamp_age_s=3.0),
+                                  TaskSpec("healthy", stamps_once, max_stamp_age_s=3.0))
+    s.start()
+    await settle()
+    s.poll()                                       # t=0
+    healthy = s.context("healthy")
+    assert healthy is not None
+    for n in range(1, 4):
+        clk.advance(8.5)                           # an 8 s stall before each poll
+        healthy.stamp()                            # the healthy task stamps when the loop runs again ...
+        s.poll()
+        assert pages.items == [], n                # ... and the blocker's age is 8.5 n - 8 n: still under 3 s
+    clk.advance(8.5)
+    healthy.stamp()
+    s.poll()                                       # credit 30 s used: 34 - 30 = 4 s > 3 s
+    assert [p[1] for p in pages.items] == ["task blocker stale"]
+    assert s.restarts("healthy") == 0
+    await s.stop_all()
+
+
+async def test_one_long_freeze_is_forgiven_in_full_so_the_fence_keeps_its_own_label() -> None:
+    """Chaos re-check (2026-12-31, pc_sleep_90s): with the credit bounded from the first stall, a 90 s PC sleep
+    ended as 'critical_task: lease-keeper-link: stale stamp (60.2 s)' (the F1 label) instead of the lease fence's
+    'process stalled 90 s'. A task's first stall since its stamp is now taken off in full."""
+    s, clk, exits, pages, _ = sup(TaskSpec(LINK, stamps_once, max_stamp_age_s=3.0, critical=True))
+    s.start()
+    await settle()
+    s.poll()                                       # t=0
+    clk.advance(90.5)                              # the whole process frozen 90 s
+    s.poll()
+    assert exits.reasons == [] and pages.items == []
+    await s.stop_all()
+
+
 async def test_add_and_run_loop() -> None:
     clk = FakeClock()
     s = TaskSupervisor([], clock=clk, exit_fn=Exits(), poll_interval_s=0.001)
@@ -221,7 +348,7 @@ class FakeNotifier(SdNotifier):
 
 
 def test_watchdog_feeds_only_while_lease_ok_and_alerts_on_lag() -> None:
-    n, lags = FakeNotifier(), []
+    n, lags = FakeNotifier(), list[float]()
     lease = {"ok": True}
     wd = LoopWatchdog(n, lease_ok=lambda: lease["ok"], on_lag=lags.append)
     wd.beat(0.01)
