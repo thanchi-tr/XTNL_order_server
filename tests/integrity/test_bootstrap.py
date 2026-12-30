@@ -8,6 +8,7 @@ from decimal import Decimal
 from typing import Any
 
 import pytest
+from redis.exceptions import TimeoutError as RedisTimeoutError
 
 from src.cache import keys as K
 from src.cache.scripts import ApplyResult, NoBootQueue, RedisState, read_boot_id
@@ -268,3 +269,175 @@ async def test_run_serves_signals(redis: Any, cache: RedisState, db: FakeIntegri
     stop.set()
     sm8.signal("stop")
     await asyncio.wait_for(task, 2.0)
+
+
+# ---- transient Redis errors (F2: a redis TimeoutError must not abort a LEADER_INIT SM8) ----------------------
+def flaky_exists(redis: Any, fails: int, exc: BaseException | None = None) -> list[int]:
+    """Make `redis.exists` raise `exc` (default redis TimeoutError) on its first `fails` calls."""
+    real = redis.exists
+    calls: list[int] = []
+
+    async def exists(*keys: Any) -> Any:
+        calls.append(1)
+        if len(calls) <= fails:
+            raise exc if exc is not None else RedisTimeoutError("Timeout reading from socket")
+        return await real(*keys)
+
+    redis.exists = exists
+    return calls
+
+
+def flaky_lock_set(redis: Any, fails: int, *, lost_reply: bool = False,
+                   exc: BaseException | None = None) -> list[int]:
+    """Make `SET redis:boot_lock ... NX` raise on its first `fails` calls; with `lost_reply` the SET is
+    applied first (the reply is lost). Other SETs pass through."""
+    real = redis.set
+    calls: list[int] = []
+
+    async def set_(name: Any, *args: Any, **kw: Any) -> Any:
+        if name == K.BOOT_LOCK and kw.get("nx"):
+            calls.append(1)
+            if len(calls) <= fails:
+                if lost_reply:
+                    await real(name, *args, **kw)
+                raise exc if exc is not None else RedisTimeoutError("Timeout reading from socket")
+        return await real(name, *args, **kw)
+
+    redis.set = set_
+    return calls
+
+
+async def test_price_barrier_poll_timeout_does_not_abort(redis: Any, cache: RedisState, db: FakeIntegrityDb,
+                                                         identity: BootIdentity, no_boot: NoBootQueue,
+                                                         clock: ManualClock) -> None:
+    seed_db(db)
+    await cache.write_conn("stonex", "prices", T0)
+    calls = flaky_exists(redis, 2)
+    sm8 = make(redis, cache, db, identity, no_boot, clock, price_adapters=lambda: ["stonex"])
+    assert await asyncio.wait_for(sm8.run_once(in_place=False, deadline_ms=clock() + 100_000), 5.0)
+    assert len(calls) == 3                       # two failed polls, then the live key is seen
+    assert sm8.state is BootState.READY
+    assert await read_boot_id(redis) == f"run-1:{EPOCH}"
+    assert await redis.get(K.BOOT_LOCK) is None
+
+
+async def test_price_barrier_poll_always_failing_stays_bounded(redis: Any, cache: RedisState,
+                                                                db: FakeIntegrityDb, identity: BootIdentity,
+                                                                no_boot: NoBootQueue) -> None:
+    clock = TickingClock(1_000)
+    flaky_exists(redis, 10**9)
+    sm8 = make(redis, cache, db, identity, no_boot, clock, price_adapters=lambda: ["stonex"], price_wait_ms=5_000)
+    assert await asyncio.wait_for(sm8.run_once(in_place=False, deadline_ms=clock.ms + 100_000), 5.0)
+    assert sm8.state is BootState.READY          # the wait timed out and SM8 continued
+
+
+async def test_price_barrier_cancel_propagates(redis: Any, cache: RedisState, db: FakeIntegrityDb,
+                                               identity: BootIdentity, no_boot: NoBootQueue,
+                                               clock: ManualClock) -> None:
+    flaky_exists(redis, 1, asyncio.CancelledError())
+    sm8 = make(redis, cache, db, identity, no_boot, clock, price_adapters=lambda: ["stonex"])
+    with pytest.raises(asyncio.CancelledError):
+        await sm8.run_once(in_place=False, deadline_ms=clock() + 100_000)
+    assert sm8.state is BootState.NOT_BOOTED
+    assert await redis.get(K.BOOT_LOCK) is None
+    assert await read_boot_id(redis) is None
+
+
+async def test_try_lock_timeout_retried_within_deadline(redis: Any, cache: RedisState, db: FakeIntegrityDb,
+                                                        identity: BootIdentity, no_boot: NoBootQueue,
+                                                        clock: ManualClock) -> None:
+    seed_db(db)
+    calls = flaky_lock_set(redis, 1)
+    sm8 = make(redis, cache, db, identity, no_boot, clock)
+    assert await asyncio.wait_for(sm8.run_once(in_place=False, deadline_ms=clock() + 100_000), 5.0)
+    assert len(calls) == 2
+    assert sm8.state is BootState.READY
+    assert await read_boot_id(redis) == f"run-1:{EPOCH}"
+
+
+async def test_try_lock_error_in_place_propagates(redis: Any, cache: RedisState, db: FakeIntegrityDb,
+                                                  identity: BootIdentity, no_boot: NoBootQueue,
+                                                  clock: ManualClock) -> None:
+    flaky_lock_set(redis, 1)
+    sm8 = make(redis, cache, db, identity, no_boot, clock)
+    with pytest.raises(RedisTimeoutError):       # no deadline: run() logs it and waits for the next signal
+        await sm8.run_once(in_place=True)
+    assert await sm8.run_once(in_place=True)
+
+
+async def test_lost_set_nx_reply_is_acquired(redis: Any, cache: RedisState, db: FakeIntegrityDb,
+                                             identity: BootIdentity, no_boot: NoBootQueue,
+                                             clock: ManualClock) -> None:
+    flaky_lock_set(redis, 1, lost_reply=True)
+    sm8 = make(redis, cache, db, identity, no_boot, clock, lock_ttl_ms=600_000)
+    # A frozen clock and a 10-minute TTL: only recognising our own token can finish in time.
+    assert await asyncio.wait_for(sm8.run_once(in_place=False, deadline_ms=clock() + 100_000), 5.0)
+    assert sm8.state is BootState.READY
+    assert await redis.get(K.BOOT_LOCK) is None
+    # In place (no deadline): the error propagates, and the next run finds our token and goes ahead.
+    await redis.delete(K.BOOT_ID)
+    flaky_lock_set(redis, 1, lost_reply=True)
+    sm8b = make(redis, cache, db, identity, no_boot, ManualClock(), owner="sm8:fixed", lock_ttl_ms=600_000)
+    with pytest.raises(RedisTimeoutError):
+        await sm8b.run_once(in_place=True)
+    assert await redis.get(K.BOOT_LOCK) == b"sm8:fixed"
+    assert await asyncio.wait_for(sm8b.run_once(in_place=True), 5.0)
+    assert await redis.get(K.BOOT_LOCK) is None
+
+
+async def test_own_lock_found_gets_full_ttl(redis: Any, cache: RedisState, db: FakeIntegrityDb,
+                                            identity: BootIdentity, no_boot: NoBootQueue,
+                                            clock: ManualClock) -> None:
+    # Retries ate most of the TTL: our own token is left with 100 ms. Accepting it must refresh the TTL,
+    # or it expires before _renew_loop's first renew (ttl/3) and SM8 aborts with LockLost.
+    await redis.set(K.BOOT_LOCK, "sm8:fixed", px=100)
+    sm8 = make(redis, cache, db, identity, no_boot, clock, owner="sm8:fixed", lock_ttl_ms=15_000)
+    assert await asyncio.wait_for(sm8._acquire(clock() + 100_000), 5.0)
+    assert await redis.get(K.BOOT_LOCK) == b"sm8:fixed"
+    assert 14_000 < await redis.pttl(K.BOOT_LOCK) <= 15_000
+    # The lost SET NX reply case: acquired at once (frozen clock), with the full TTL.
+    await redis.delete(K.BOOT_LOCK)
+    flaky_lock_set(redis, 1, lost_reply=True)
+    assert await asyncio.wait_for(sm8._acquire(clock() + 100_000), 5.0)
+    assert 14_000 < await redis.pttl(K.BOOT_LOCK) <= 15_000
+
+
+async def test_own_lock_expiring_before_refresh_retries_set_nx(redis: Any, cache: RedisState,
+                                                               db: FakeIntegrityDb, identity: BootIdentity,
+                                                               no_boot: NoBootQueue, clock: ManualClock) -> None:
+    await redis.set(K.BOOT_LOCK, "sm8:fixed", px=60_000)
+    real_get = redis.get
+    gets: list[int] = []
+
+    async def get(name: Any) -> Any:
+        value = await real_get(name)
+        if name == K.BOOT_LOCK and not gets:
+            gets.append(1)
+            await redis.delete(K.BOOT_LOCK)      # expires between the GET and the TTL refresh
+        return value
+
+    redis.get = get
+    sm8 = make(redis, cache, db, identity, no_boot, clock, owner="sm8:fixed", lock_ttl_ms=15_000)
+    assert await asyncio.wait_for(sm8._acquire(None), 5.0)
+    assert await real_get(K.BOOT_LOCK) == b"sm8:fixed"   # taken again by SET NX
+    assert 14_000 < await redis.pttl(K.BOOT_LOCK) <= 15_000
+
+
+async def test_lock_redis_always_failing_ends_at_deadline(redis: Any, cache: RedisState, db: FakeIntegrityDb,
+                                                          identity: BootIdentity, no_boot: NoBootQueue) -> None:
+    clock = TickingClock(10_000)
+    flaky_lock_set(redis, 10**9)
+    sm8 = make(redis, cache, db, identity, no_boot, clock)
+    with pytest.raises(BootstrapDeadline):
+        await asyncio.wait_for(sm8.run_once(in_place=False, deadline_ms=clock.ms + 50_000), 5.0)
+    assert sm8.state is BootState.NOT_BOOTED
+    assert await read_boot_id(redis) is None
+
+
+async def test_lock_cancel_propagates(redis: Any, cache: RedisState, db: FakeIntegrityDb, identity: BootIdentity,
+                                      no_boot: NoBootQueue, clock: ManualClock) -> None:
+    flaky_lock_set(redis, 1, exc=asyncio.CancelledError())
+    sm8 = make(redis, cache, db, identity, no_boot, clock)
+    with pytest.raises(asyncio.CancelledError):
+        await sm8.run_once(in_place=False, deadline_ms=clock() + 100_000)
+    assert await read_boot_id(redis) is None

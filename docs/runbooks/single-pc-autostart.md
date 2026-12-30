@@ -13,7 +13,7 @@ Docker restart).
 | `deploy/local/docker-compose.local.yml` | Live stack `xtnl-local`: PostgreSQL 17 (volume `xtnl_local_pg`), Redis 7.4 (memory only), etcd 3.5.17 (volume `xtnl_local_etcd`); `restart: unless-stopped`; ports 127.0.0.1:55433 / 56380 / 52380. Separate from the throwaway test stack (`deploy/docker-compose.dev.yml`, 55432 / 56379 / 52379) |
 | `deploy/env/local-live.env.example` -> `deploy/env/local.env` | Engine settings (no credentials) |
 | `deploy/local/start-xtnl.ps1` | What the task runs: waits for Docker, `compose up --wait`, migrations, clock check, then `run-local.ps1`; retries all of that itself after a failure |
-| `deploy/local/run-local.ps1` | Runs the engine and restarts it after a hard exit (codes 70-79) |
+| `deploy/local/run-local.ps1` | Runs the engine and restarts it after a hard exit (codes 70-79) or a crash (any exit but a clean stop, 0) |
 | `deploy/local/stop-xtnl.ps1` (+ `send-ctrl-c.ps1`) | Graceful stop (Ctrl+C to the hidden console, the engine drains) |
 | `deploy/local/install-autostart.ps1` / `uninstall-autostart.ps1` | Register / remove the scheduled task `XTNL engine` |
 | `deploy/local/status-xtnl.ps1` | Task, containers, last log lines, the last `ALERT:` / `PAGE[critical]` lines, `uptime show` / `catchup show`, the API, the clock, redis-md and the ARM |
@@ -114,33 +114,87 @@ Desktop runs per user); restart on failure every 1 min up to 999 times; no time 
 keeps running when unplugged; a missed start runs as soon as possible; normal priority. Re-running the install
 replaces the task.
 
+**Self-healing start (watchdog trigger).** The task has a second trigger: once at midnight of the install day,
+then every 5 min with no end (`New-ScheduledTaskTrigger -Once -At (Get-Date).Date -RepetitionInterval
+(New-TimeSpan -Minutes 5)`). A second start while one runs is ignored (`IgnoreNew`), so a repetition while
+`start-xtnl.ps1` runs is dropped; it only starts a chain that has ended (a clean exit, a configuration stop, an
+error, a kill), within 5 min. The mutex `Global\XTNL-engine-start` stays the second guard: never two engines.
+The install prints `watchdog: ... every PT5M, end none (indefinite)`. It runs only while you are logged on, like
+the task. With the watchdog, an install without `-StartNow` also starts the engine within 5 min (unless the stop
+marker below holds). A held start (stop marker) or a refused one (configuration, exit 78) ends at once, so
+with Windows Terminal as the default terminal (it ignores `-WindowStyle Hidden`) each 5-min relaunch opens a
+short-lived console window: install with `-ViaConhost` there.
+
+**Stop marker.** `stop-xtnl.ps1` first writes `var\logs\start-xtnl.stopped` (the stop time). While that file is
+newer than the current log-on (the `Win32_LogonSession` start; if that cannot be read, the marker counts as
+newer), `start-xtnl.ps1` exits 0 right after taking the mutex and logs one line per marker: `stopped by
+stop-xtnl.ps1 at T; not starting until the next log-on or the start command`; the 5-min relaunches log nothing
+more. The next log-on removes an older marker and starts. Every start path below removes it first: the start
+command, `install-autostart.ps1 -StartNow`, and `ups-watch.ps1`'s mains-back restart. A plain
+`Start-ScheduledTask` after `stop-xtnl.ps1` does **not** start the engine (the marker holds): use the start
+command.
+
 Task Scheduler's restart on failure covers a task that fails to launch, not a script that exits with an error
 code, so `start-xtnl.ps1` retries its own failures: Docker not up in 10 min, compose or migrations failing, the
 clock not within 50 ms in 15 min, or the engine ending with any code other than 0 (clean stop) or 78
-(configuration). It logs `attempt ended (exit N)` and starts again from the Docker check after 60 s, doubling to
-15 min (reset after a run of 10 min or more). Only a clean stop, a configuration problem (78) or `stop-xtnl.ps1`
-ends it. If a terminal window stays open after log-on (Windows Terminal as the default terminal
-ignores `-WindowStyle Hidden`), re-install with `-ViaConhost`.
+(configuration). It logs `attempt ended (exit N), <meaning>` and starts again from the Docker check after 60 s,
+doubling to 15 min (reset after an attempt of 10 min or more). Only a clean stop, a configuration problem (78) or
+`stop-xtnl.ps1` ends it; the watchdog trigger then starts it again within 5 min unless the stop marker holds.
+Exit 1073807364 (0x40010004) reads `killed: session ended or console closed (log-off, shutdown, restart)`.
+The `ALERT: the engine has not run for N min` count starts at the end of the last engine run of 10 min or more
+(else at the first failed attempt), so the end of a long run never logs it at once. A configuration stop (78)
+logs `ALERT: configuration refused (exit 78; ...)` with its reason and writes `var\logs\start-xtnl.refused`; a
+5-min relaunch refused for the same reason logs `configuration still refused (...)` instead, so the ALERT repeats
+at most hourly. Once a start passes the checks (the engine still runs 120 s after its start, past its
+`--check-config`, or its run ends with a code other than 78), the file is removed with one line
+`configuration accepted again`. While the same refusal stands unchanged (its fingerprint in the file: names and
+file times only, never a value: the env file's time, the names of the Windows User variables set, the git HEAD,
+the `run-local.ps1` / `pyproject.toml` times, `.venv` present) and its ALERT is younger than 60 min, a relaunch
+exits 78 at once with one `configuration still refused (unchanged): <reason>` line per ALERT, instead of rerunning
+Docker, compose, the migrations and the clock wait every 5 min. Editing the env file, adding or removing a Windows
+User variable, a new commit or a `.venv` runs the full start at the next relaunch; a changed Windows User variable
+*value* is not seen (values are never stored): run
+`Remove-Item -LiteralPath var\logs\start-xtnl.refused -ErrorAction SilentlyContinue`, then the start command.
+Before it starts `run-local.ps1` (and at the start of each attempt), `start-xtnl.ps1` looks (read-only) for an engine
+(`python ... -m src.main`) or a `run-local.ps1` from this folder that is still running outside it, which an
+earlier start that logged `warning: no kill-on-close job` can leave behind; it then starts no second engine, logs
+`an engine from this folder is still running (pid N): not starting a second one; retrying` once and checks again
+every 60 s. It never ends that process: end it in Task Manager (or let it stop) and the next check starts the
+chain. If a terminal window stays open after log-on (Windows Terminal as the default
+terminal ignores `-WindowStyle Hidden`), re-install with `-ViaConhost`.
 
 The first start creates the volumes and an empty database; the migrations run; the first catch-up reads
 `XTNL_CATCHUP_FIRST_RUN_DAYS` (7) days of broker history (see "Carry over" below for the alternative).
 
 ## Start, stop, status
 
+From a PowerShell window in the project folder. The start command removes the stop marker, then starts the task:
+
 ```
-Start-ScheduledTask -TaskName 'XTNL engine'                                          # start (hidden)
-powershell -NoProfile -ExecutionPolicy Bypass -File deploy\local\start-xtnl.ps1      # or in this window (Ctrl+C stops)
+Remove-Item -LiteralPath var\logs\start-xtnl.stopped -ErrorAction SilentlyContinue; Start-ScheduledTask -TaskName 'XTNL engine'   # start (hidden)
+Remove-Item -LiteralPath var\logs\start-xtnl.stopped -ErrorAction SilentlyContinue; powershell -NoProfile -ExecutionPolicy Bypass -File deploy\local\start-xtnl.ps1   # or in this window
 powershell -NoProfile -ExecutionPolicy Bypass -File deploy\local\stop-xtnl.ps1       # graceful stop, containers keep running
 powershell -NoProfile -ExecutionPolicy Bypass -File deploy\local\stop-xtnl.ps1 -Containers   # also `docker compose stop`
 powershell -NoProfile -ExecutionPolicy Bypass -File deploy\local\status-xtnl.ps1     # task, containers, log tail, uptime / catch-up
 ```
 
+"Restart the task" in this and the other runbooks means `stop-xtnl.ps1`, then the start command above. A plain
+`Start-ScheduledTask -TaskName 'XTNL engine'` after `stop-xtnl.ps1` leaves the engine stopped (the stop marker
+holds, one `stopped by stop-xtnl.ps1` line in the log). If `status-xtnl.ps1` shows the task not running a few
+seconds after the start command (a start while the stopped task still shows Running is ignored: `IgnoreNew`),
+it starts within 5 min: the watchdog trigger. `status-xtnl.ps1` also prints `stop marker: held since T (start
+with: <the start command>)` while the stop marker exists and `configuration refused: <reason>` (names only,
+never values) while `var\logs\start-xtnl.refused` exists.
+
 * Only one `start-xtnl.ps1` runs at a time (mutex `Global\XTNL-engine-start` + `var\logs\start-xtnl.pid`); a
-  second copy logs "already running" and exits 0.
-* `stop-xtnl.ps1` sends Ctrl+C to the hidden console: the engine drains on SIGINT and records
-  `end_reason = SIGINT`; `start-xtnl.ps1` exits 0, so the task does not restart it. After 90 s it ends the
-  task hard; every child is in a kill-on-close job object, so nothing is left running, and the next start-up
-  catch-up re-reads what changed.
+  second copy (for example the watchdog trigger while you run it in a window) exits 0 and logs "already running"
+  once per running copy.
+* `stop-xtnl.ps1` writes the stop marker, then sends Ctrl+C to the hidden console: the engine drains on SIGINT and
+  records `end_reason = SIGINT`; `start-xtnl.ps1` exits 0 and the watchdog's 5-min starts hold (stop marker)
+  until the next log-on or the start command. After 90 s it ends the task hard; every child is in a kill-on-close
+  job object, so nothing is left running, and the next start-up catch-up re-reads what changed.
+* Ctrl+C in a window running `start-xtnl.ps1` writes no marker: the watchdog starts the task (hidden) again within
+  5 min. Stop with `stop-xtnl.ps1` to keep it stopped.
 * Do not also run `run-local.ps1` by hand while the task runs; the etcd lease keeps a single leader anyway.
 
 ## SAFE_HOLD on this PC (auto-resume)
@@ -154,7 +208,8 @@ operator-only again), and resumes a hold itself (operations.md §4 / §17, accep
   (PostgreSQL writable, etcd reachable, engine Redis writable, clock within 50 ms). Log: `SAFE_HOLD set since ...;
   single PC: auto-resume N of 6 in S s while the hard checks pass`.
 * It waits the cool-down: 5 min for the first auto-resume, doubling for each earlier one within the 24 h before the
-  hold (10, 20, 40, then 60 min). A failing hard check restarts the cool-down.
+  hold (10, 20, 40, then 60 min). A hard check that keeps failing for 30 s restarts the cool-down; a shorter
+  failure only pauses it (it never resumes while a check fails).
 * It then runs the operator resume itself: `cluster_state.safe_hold` cleared, `last_resume_at` set, `resumed_by`
   = `system:single-pc-auto-resume`, one `operator_audit` row (`safe_hold.resume`, operator
   `system.single-pc-auto-resume`, the held reason in the detail), the etcd mirror written. It clears only the hold
@@ -211,7 +266,8 @@ ingestion and Oversee behave exactly as without it. Turning it on never affects 
      sets `XTNL_MD_REDIS_URL`, `XTNL_MD_REDIS_READER_URL` and the content-hash key in the Windows User
      environment (never in a file, never printed);
   2. set `XTNL_MD_ENABLED=1` in `deploy\env\local.env`;
-  3. restart the task (`stop-xtnl.ps1`, then `Start-ScheduledTask -TaskName 'XTNL engine'`).
+  3. restart the task (`stop-xtnl.ps1`, then the start command of "Start, stop, status", which removes the stop
+     marker).
 
   After the plain `compose up --wait`, `start-xtnl.ps1` then runs `docker compose -f
   deploy\local\docker-compose.local.yml --profile md up -d redis-md` (`127.0.0.1:56382`, 2 GB limit). This step
@@ -235,7 +291,7 @@ ingestion and Oversee behave exactly as without it. Turning it on never affects 
   (json-file, 3 x 10 MB per container).
 * Task history: Task Scheduler > Task Scheduler Library > `XTNL engine` > History, or `status-xtnl.ps1`
   (`last result`: 0 clean stop, 78 configuration, 0x41301 = running; 10 Docker not up, 11 compose failed,
-  12 migrations failed, 13 clock not within 50 ms appear only with `start-xtnl.ps1 -NoRetry`, because the task's
+  12 migrations failed, 13 clock not within 50 ms, 14 an engine from this folder still running appear only with `start-xtnl.ps1 -NoRetry`, because the task's
   run retries them itself).
 
 ## What happens on reboot, sleep, Windows update
@@ -254,7 +310,9 @@ ingestion and Oversee behave exactly as without it. Turning it on never affects 
 * **Docker Desktop restart or update:** the containers restart; the engine loses PostgreSQL / Redis / etcd for a
   while. Short outages are handled in place (Redis loss: SM8); a lease loss hard-exits the engine and
   `run-local.ps1` restarts it.
-* **Log-off:** the task stops with your session (hard stop; next log-on starts it again with a catch-up).
+* **Log-off:** the task stops with your session (hard stop; the last lines may be `run-local.ps1 ended (exit
+  1073807364)` and `attempt ended (exit 1073807364), killed: session ended or console closed`, with no ALERT after
+  a long run). The next log-on starts it again with a catch-up, and removes a stop marker from before it.
 * **Shut down while Windows Fast Startup is on (the Windows default):** Shut down is a log-off plus a kernel
   hibernate, not a sleep. Event Viewer > System shows Winlogon 7002 (log-off), then Kernel-Power 187 and 42
   "entering sleep" (reason Application API), and at the next start Kernel-Power 107 and Kernel-Boot 27 "boot type
@@ -356,7 +414,10 @@ What the watcher does, every `-PollSeconds` (30) reading `Win32_Battery`:
   nothing more with `-NoShutdown` (B2). The runtime is the main trigger; the charge threshold is a high backstop
   because the reported charge is non-linear. `0` turns a threshold off.
 * **Mains back before the shutdown was issued:** no shutdown, and if the engine task was running before the watcher
-  stopped it, `Start-ScheduledTask 'XTNL engine'` starts it again (its `compose up` brings the containers back).
+  stopped it, the watcher removes the stop marker `stop-xtnl.ps1` wrote and `Start-ScheduledTask 'XTNL engine'`
+  starts it again (its `compose up` brings the containers back). If it was not running, the marker this stop wrote
+  is removed too (the watchdog trigger then runs as before), unless a marker was already there (a deliberate stop
+  keeps holding).
   After a battery reading, mains counts as back only after two mains readings in a row, 5 s apart (the same rule
   as the countdown below), both in the main loop and in the re-check right after the stop. A single odd reading
   logs `one mains reading ... was not repeated` and the watcher stays on battery, so a glitch near the threshold
@@ -408,10 +469,11 @@ state `Running`; three containers `healthy`; `uptime show` lists the current run
 incomplete catch-up: follow [downtime-catchup.md](downtime-catchup.md).
 
 If the engine does not come up: read the newest log for the `[start-xtnl]` lines before each
-`attempt ended (exit N)` (it keeps retrying) or before `start-xtnl exits (N)` (it stopped). `ALERT:` lines mark
+`attempt ended (exit N)` (it keeps retrying) or before `start-xtnl exits (N)` (it stopped; the watchdog starts it
+again within 5 min). `stopped by stop-xtnl.ps1 at T` means the stop marker holds: use the start command. `ALERT:` lines mark
 what keeps it from recording: `the engine has not run for N min` (after 30 min of failed attempts, hourly after),
-`configuration refused (exit 78)`, `clock not within the limit ... starting the engine anyway`, `engine restart
-loop` (run-local.ps1: 5 hard exits within 30 min); once the engine runs, `PAGE[critical] engine not recording on
+`configuration refused (exit 78)` (with its reason, at most hourly while the same refusal lasts), `clock not within the limit ... starting the engine anyway`, `engine restart
+loop` (run-local.ps1: 5 restarts (hard exits or crashes) within 30 min, with how many of each); once the engine runs, `PAGE[critical] engine not recording on
 the single PC` and `SAFE_HOLD auto-resume stopped` (also sent to the alert channels when configured). `status-xtnl.ps1`
 lists the last 20 of them over every log (`-AlertLines N` for more); by hand:
 `Select-String -Path var\logs\xtnl-*.log -Pattern 'ALERT:|PAGE\[critical\]' | Select-Object -Last 20`. 78 = configuration:
@@ -432,7 +494,9 @@ engine runs, but the receiver refuses every beat with 401 and nothing off the PC
 
 The default is a fresh database: the first catch-up re-reads 7 days of broker history. To keep the rows the
 engine already stored in the throwaway stack's `xtnl_live` database (tmpfs: lost when that stack stops), copy it
-**before** the first start of the task, with the engine stopped (this only reads `xtnl_live`):
+**before** you run `install-autostart.ps1` (its 5-min watchdog trigger starts the engine even with "register
+only"). If the task is already installed, run `stop-xtnl.ps1` first (its stop marker keeps the watchdog from
+starting it) and use the start command under "Start, stop, status" afterwards. This only reads `xtnl_live`:
 
 ```
 docker compose -f deploy\local\docker-compose.local.yml up -d --wait
@@ -534,9 +598,9 @@ Remove-Item Env:XTNL_ETCD_CLUSTER_TOKEN
 # 5. Adopt it, audited, with a second person (phone them; give the old and new cluster_id and the reason):
 .venv\Scripts\python.exe -m src.ops epoch adopt <etcd_cluster_id> --from-cluster-id <cluster_id> `
     --operator <you> --approver <second person> --reason "etcd rebuilt with token xtnl-local-r20261122-0930"
-# 6. Start again:
+# 6. Start again (the start command: step 0's stop marker is removed first):
 Enable-ScheduledTask -TaskName 'XTNL engine'
-Start-ScheduledTask -TaskName 'XTNL engine'
+Remove-Item -LiteralPath var\logs\start-xtnl.stopped -ErrorAction SilentlyContinue; Start-ScheduledTask -TaskName 'XTNL engine'
 ```
 
 * If step 4 still shows the **same** cluster_id, either the token did not reach compose (the variable was not set

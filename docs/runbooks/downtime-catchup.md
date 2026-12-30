@@ -41,7 +41,7 @@ Rules: `.claude/rules/operations.md` §17 (single-PC mode), `oversee-rules.md` �
 4. **Sleep.** When the PC wakes, the engine notices the wall-clock jump (`suspended_gaps` +1), re-subscribes every
    broker stream and runs a `resume_after_sleep` catch-up from the coverage written before the sleep. If the
    sleep outlived the leader lease, the engine hard-exits instead; `deploy/local/run-local.ps1` restarts it
-   (exit codes 70–79, back-off 5 s doubling to 120 s) and the restart runs a `startup` catch-up.
+   (exit codes 70–79, or any crash: every exit but a clean stop 0; back-off 5 s doubling to 120 s) and the restart runs a `startup` catch-up.
 5. **Broker drop while running.** A lost socket, a gap or a lost login on the orders / account path stops
    coverage at once; after the reconnect a `reconnect` catch-up re-reads the history for that period.
 6. **A failed catch-up** (broker unreachable, reads or single history pages timing out or refused, rows the

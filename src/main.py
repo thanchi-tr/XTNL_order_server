@@ -4,7 +4,10 @@
 * `--check-config` builds the full composition (src/runtime/wiring.py) without connecting anything.
 * Any node drains its own DLQ spill file at start-up (tier-persistence.md §5).
 * uvloop on Linux (never imported on Windows); the stdlib loop elsewhere.
-* Runs the NodeController (SM9) plus the event-loop watchdog feeding systemd `WATCHDOG=1`.
+* Runs the NodeController (SM9) plus the event-loop watchdog feeding systemd `WATCHDOG=1` and, each beat, the
+  lease keeper's single-PC loop watchdog (`loop_beat_lease_ok`; armed only with XTNL_SINGLE_PC=1).
+* Logging is non-blocking for the whole process (src/observability/logs.py: one queue in front of the stderr
+  handler), so a stalled stderr pipe never blocks the event loop or the lease keeper.
 * SIGTERM / SIGINT -> graceful DRAINING (planned switchover) when leader, then exit.
 * Structured JSON logs (src/observability/logs.py) and the Prometheus exporter on XTNL_METRICS_ADDR
   (src/observability/exporter.py, src/runtime/telemetry.py) in every role (IMPLEMENTATION_PLAN 5.6).
@@ -37,6 +40,7 @@ from src.observability.redact import (  # re-exported: the names src.main has al
 from src.runtime.config import RuntimeConfig
 from src.runtime.etcd import HttpEtcdClient
 from src.runtime.health import HealthRecord
+from src.runtime.lease import LeaseKeeper
 from src.runtime.node import NodeController
 from src.runtime.roles import NodeRole
 from src.runtime.probes import ADDRESSES_TTL_S, local_addresses
@@ -56,7 +60,8 @@ from src.runtime.wiring import Engine, WiringError, build_engine, check_composit
 log = logging.getLogger("xtnl.main")
 
 __all__ = ["EX_CONFIG", "QUIET_HTTP_LOGGERS", "REDACTED_SCHEMES", "UrlRedactingFilter", "configure_logging",
-           "engine_telemetry", "event_loop_factory", "main", "parse_args", "redact_urls", "run_engine"]
+           "engine_telemetry", "event_loop_factory", "loop_beat_lease_ok", "main", "parse_args", "redact_urls",
+           "run_engine"]
 
 EX_CONFIG = 78
 
@@ -64,8 +69,10 @@ EX_CONFIG = 78
 def configure_logging(level: str, root: logging.Logger | None = None, *, node: str | None = None,
                       environ: Mapping[str, str] | None = None) -> str:
     """Root logging for the engine (src/observability/logs.py): JSON lines on Linux (XTNL_LOG_FORMAT
-    overrides), every handler redacting URLs / DSNs, the HTTP client loggers at WARNING. Returns the format."""
-    return _configure_logging(level, root, node=node, environ=environ)
+    overrides), every handler redacting URLs / DSNs, the HTTP client loggers at WARNING. Returns the format.
+    The process root (`root=None`) logs through the non-blocking queue (chaos F4): a stalled stderr pipe never
+    blocks the event loop or the lease keeper; drained (<= 1 s) at exit and before a hard exit."""
+    return _configure_logging(level, root, node=node, environ=environ, nonblocking=root is None)
 
 
 def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
@@ -152,6 +159,19 @@ def engine_telemetry(engine: Engine, watchdog: LoopWatchdog | None) -> Telemetry
     return telemetry
 
 
+def loop_beat_lease_ok(keeper: LeaseKeeper) -> Callable[[], bool]:
+    """The LoopWatchdog's per-beat check (1 s, on the event loop): publish the beat to the keeper (the single-PC
+    loop watchdog, `LeaseKeeper.enable_loop_watchdog`; a no-op store elsewhere), then whether the lease, if held,
+    is still valid (systemd `WATCHDOG=1` on AWS, operations.md §3)."""
+    beat: Callable[[], None] | None = getattr(keeper, "note_loop_beat", None)
+
+    def lease_ok() -> bool:
+        if beat is not None:
+            beat()
+        return not keeper.holds_lease() or keeper.lease_valid()
+    return lease_ok
+
+
 def stop_reason(controller: NodeController, uptime: UptimeTracker, error: BaseException | None) -> str:
     """engine_runs.end_reason of a clean stop: the signal that asked for it, else why the controller ended."""
     if uptime.stop_reason is not None:
@@ -168,8 +188,8 @@ async def run_engine(controller: NodeController, engine: Engine | None = None) -
         drained = await drain_spill_at_startup(engine)
         if drained:
             log.info("start-up spill drain delivered %d DLQ rows", drained)
+    watchdog = LoopWatchdog(SdNotifier(), lease_ok=loop_beat_lease_ok(controller.keeper))
     keeper = controller.keeper
-    watchdog = LoopWatchdog(SdNotifier(), lease_ok=lambda: not keeper.holds_lease() or keeper.lease_valid())
     stop = asyncio.Event()
     uptime = engine.uptime if engine is not None else None
     _install_signal_handlers(asyncio.get_running_loop(), controller,

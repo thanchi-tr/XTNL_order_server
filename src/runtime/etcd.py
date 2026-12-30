@@ -12,7 +12,10 @@ gateway over httpx:
     POST /v3/kv/txn           compare create_revision == 0, then put with lease  (campaign)
 
 All three endpoints are configured; a failed request is retried at once on the next endpoint,
-inside the caller's total time budget (§2 "retrying at once on another endpoint").
+inside the caller's total time budget (§2 "retrying at once on another endpoint"). The endpoint list is
+de-duplicated (order kept): the single PC lists its one etcd three times (the config requires three), and with
+ONE distinct endpoint the single try gets the caller's whole remaining budget instead of 0.9 s slices against
+the same server (chaos F4). Three distinct members (AWS): unchanged, `per_request_timeout_s` per try.
 
 TLS (IMPLEMENTATION_PLAN 4.7): `verify=` takes the internal CA bundle (XTNL_ETCD_CA) and `cert=` the
 client certificate and key (XTNL_ETCD_CERT, XTNL_ETCD_KEY) for etcd `client-cert-auth`; `EtcdTls.from_env`
@@ -183,7 +186,7 @@ class HttpEtcdClient:
                  cert: tuple[str, str] | None = None) -> None:
         if not endpoints:
             raise ValueError("at least one etcd endpoint is required")
-        self._endpoints = [e.rstrip("/") for e in endpoints]
+        self._endpoints = list(dict.fromkeys(e.rstrip("/") for e in endpoints))   # de-duplicated, order kept
         self._current = 0
         self._per_request = per_request_timeout_s
         self.tls = tls_context(verify, cert)
@@ -200,6 +203,7 @@ class HttpEtcdClient:
     def _post(self, path: str, body: dict[str, Any], timeout_s: float) -> dict[str, Any]:
         deadline = time.monotonic() + max(timeout_s, 0.05)
         errors: list[str] = []
+        single = len(self._endpoints) == 1          # one server: its one try gets the whole budget
         for i in range(len(self._endpoints)):
             left = deadline - time.monotonic()
             if left <= 0:
@@ -207,7 +211,7 @@ class HttpEtcdClient:
             idx = (self._current + i) % len(self._endpoints)
             url = self._endpoints[idx] + path
             try:
-                resp = self._http.post(url, json=body, timeout=min(self._per_request, left))
+                resp = self._http.post(url, json=body, timeout=left if single else min(self._per_request, left))
                 if resp.status_code >= 500:
                     raise httpx.HTTPStatusError(f"{resp.status_code}", request=resp.request, response=resp)
                 if resp.status_code >= 400:
@@ -221,7 +225,8 @@ class HttpEtcdClient:
                 return parsed
             except (httpx.TransportError, httpx.HTTPStatusError, json.JSONDecodeError) as exc:
                 errors.append(f"{url}: {exc!r}")
-                log.warning("etcd %s failed on %s; trying next endpoint", path, url)
+                if i + 1 < len(self._endpoints):    # the last failure is reported once, by the caller
+                    log.warning("etcd %s failed on %s; trying next endpoint", path, url)
         self._current = (self._current + 1) % len(self._endpoints)
         raise EtcdError(f"{path}: no endpoint answered ({'; '.join(errors) or 'budget exhausted'})")
 

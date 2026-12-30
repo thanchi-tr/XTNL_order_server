@@ -21,6 +21,7 @@ in the broker's own platform.
 | [partition-archive.md](partition-archive.md) | Lifecycle pages: partitions awaiting export, export count mismatch, disk alerts |
 | [broker-maintenance.md](broker-maintenance.md) | A broker announces maintenance: declare the window (`/etc/xtnl/maintenance.json`, identical on both nodes) |
 | [downtime-catchup.md](downtime-catchup.md) | Single-PC mode: page "downtime catch-up" / "downtime catch-up incomplete", reading `uptime show` / `catchup show` |
+| [chaos-rig.md](chaos-rig.md) | Self-recovery drills: fault injection against an isolated throwaway stack (never the live engine or its stores), verdicts, results |
 | [single-pc-autostart.md](single-pc-autostart.md) | Single-PC mode: start the engine at log-on (scheduled task `XTNL engine`), start / stop / status, reboot / sleep / update behaviour, removal |
 | [order-server-api.md](order-server-api.md) | Single-PC mode: the read-only HTTPS API for the thesis website (Pine Script order history): credentials, firewall / router / DNS steps you run yourself, Vercel settings, rotation, closing it again |
 | [live-view.md](live-view.md) | Single-PC mode: the local read-only live view (`http://127.0.0.1:8090/`): migration 0021, its login (`new-liveview-credentials.ps1`), rotation, exit 78 / `db: down`, turning it off |

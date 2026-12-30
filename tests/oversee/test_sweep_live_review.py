@@ -179,7 +179,8 @@ async def test_a_slow_pass_on_the_monotonic_clock_pages_with_wall_time() -> None
     fake_passes(sweep, [(-60_000, 0.200)], 1, starts)   # wall steps back; the pass takes 4 x interval
     await asyncio.wait_for(sweep.run(), 2.0)
     (page,) = slow_pages(pages)
-    assert page.at_ms == T0 - 60_000 and page.detail.startswith("200 ms")
+    took_ms = int(page.detail.split(" ms", 1)[0])       # a real 0.2 s sleep: 201 ms on a loaded PC (chaos rounds)
+    assert page.at_ms == T0 - 60_000 and 200 <= took_ms < 400
 
 
 async def test_a_wall_clock_step_back_does_not_delay_the_next_full_pass() -> None:

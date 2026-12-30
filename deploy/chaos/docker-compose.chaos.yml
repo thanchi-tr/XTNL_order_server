@@ -1,0 +1,75 @@
+# XTNL chaos / integration rig: a THROWAWAY copy of the single-PC stack for fault-injection drills
+# (tests/chaos/run_chaos.py). It never touches the live stack (deploy/local/docker-compose.local.yml, project
+# xtnl-local) or the test stack (deploy/docker-compose.dev.yml, project xtnl-dev): its own compose project,
+# containers, volumes and ports, all bound to 127.0.0.1.
+#
+#     PostgreSQL 127.0.0.1:55533   Redis 127.0.0.1:56480   etcd 127.0.0.1:52480
+#
+# Unlike the dev stack, PostgreSQL and etcd keep their data on named volumes, so a `docker restart` drill keeps the
+# database and the etcd cluster_id, as on the live PC. The rig drops everything with
+#     docker compose -f deploy/chaos/docker-compose.chaos.yml down -v
+# which is safe ONLY here (project xtnl-chaos). 'xtnl_chaos_only' is a local-only password for these loopback
+# containers; it is not a credential for anything else. The engine runs with the mock broker (BROKER_ENV=sandbox,
+# XTNL_USE_MOCK_BROKER=1) and no alert channel, so a drill never reads a broker account and never sends an email.
+
+name: xtnl-chaos
+
+services:
+  postgres:
+    image: postgres:17
+    restart: "no"            # throwaway: never back on its own after a reboot
+    environment:
+      POSTGRES_USER: xtnl
+      POSTGRES_PASSWORD: xtnl_chaos_only
+      POSTGRES_DB: xtnl_chaos
+      POSTGRES_INITDB_ARGS: --data-checksums
+    command: ["postgres", "-c", "idle_in_transaction_session_timeout=10s", "-c", "timezone=UTC"]
+    ports:
+      - "127.0.0.1:55533:5432"
+    volumes:
+      - xtnl_chaos_pg:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U xtnl -d xtnl_chaos"]
+      interval: 2s
+      timeout: 2s
+      retries: 30
+
+  redis:
+    image: redis:7.4
+    restart: "no"            # throwaway: never back on its own after a reboot
+    command: ["redis-server", "--save", "", "--appendonly", "no", "--maxmemory", "256mb",
+              "--maxmemory-policy", "noeviction"]
+    ports:
+      - "127.0.0.1:56480:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 2s
+      timeout: 2s
+      retries: 30
+
+  etcd:
+    image: gcr.io/etcd-development/etcd:v3.5.17
+    restart: "no"            # throwaway: never back on its own after a reboot
+    command:
+      - etcd
+      - --name=etcd-chaos
+      - --data-dir=/etcd-data
+      - --listen-client-urls=http://0.0.0.0:2379
+      - --advertise-client-urls=http://127.0.0.1:52480
+      - --heartbeat-interval=250
+      - --election-timeout=2500
+      - --auto-compaction-mode=periodic
+      - --auto-compaction-retention=1h
+    ports:
+      - "127.0.0.1:52480:2379"
+    volumes:
+      - xtnl_chaos_etcd:/etcd-data
+    healthcheck:
+      test: ["CMD", "etcdctl", "--endpoints=http://127.0.0.1:2379", "endpoint", "health"]
+      interval: 2s
+      timeout: 2s
+      retries: 30
+
+volumes:
+  xtnl_chaos_pg:
+  xtnl_chaos_etcd:

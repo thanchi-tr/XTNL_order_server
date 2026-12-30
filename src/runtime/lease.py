@@ -29,16 +29,29 @@
 * **Exit before I/O** (live review 2026-11-25, §3 "hard-exits the engine (os._exit)"): a fence arms a backstop
   (`os._exit` with the fence's exit code after `FENCE_BACKSTOP_S`, 12 s + 2 s < TTL 15 s) before the sleep-fence
   hook and the fence function run, so a hook or a log write blocked on a stalled stderr pipe can never keep a
-  lease-less ex-leader alive; the fence function itself logs the reason (`hard_exit`). The keeper logger's records
-  go through an unbounded in-memory queue (`decouple_keeper_logging`, installed by `start()`): a stalled handler
-  never blocks the keeper thread, and no line is dropped (§17: the log is the only channel on the single PC).
+  lease-less ex-leader alive; the fence function itself logs the reason (`hard_exit`). The keeper's loggers (this
+  module and the etcd client's, which logs every failed try on this thread) go through unbounded in-memory queues
+  (`decouple_keeper_logging`, installed by `start()`), and in the engine the whole process logs through one more
+  (`src.observability.logs.install_nonblocking`): a stalled handler never blocks the keeper thread or the event
+  loop, and no line is dropped (§17: the log is the only channel on the single PC).
+* **Fence deadline thread** (chaos F4, live 2026-12-31: fences at 12-58 s while a host stall held the keeper in an
+  etcd call or a log write): `start()` also runs `lease-fence-deadline`, woken at `last_ack_send + fence_after_s`
+  (re-armed by every acknowledged keepalive, released by `release()`); under the lock it re-checks that the same
+  lease is held, that no newer ack arrived and that no fence ran, then fences through the same idempotent path. A
+  keeper thread stuck in a call therefore fences at 12.0 s, and an ack arriving after the fence never revives the
+  lease. After every keepalive `tick()` reads the gap / suspend clocks again, so a freeze or a sleep during the
+  call is named by the fence that follows (`process stalled N s` / a sleep fence).
+* **Single-PC loop watchdog** (`enable_loop_watchdog`, only with `XTNL_SINGLE_PC=1`; on AWS systemd
+  `WatchdogSec=3` covers it, operations.md §17 deviation): while the lease is held, an event loop silent for more
+  than `LOOP_STALL_EXIT_S` (10 s < fence 12 s) is hard-exited through the fence path (`watchdog: event loop
+  stalled N s`, exit 79): a frozen loop with a live keeper cannot keep the lease. A keeper iteration gap above
+  `SUSPEND_GAP_S` re-bases the beat (the whole process stalled or slept: not a loop death).
 
 `tick()` performs one keeper iteration and is what the thread loops over; tests drive it directly
 with a fake monotonic clock and a fake EtcdClient.
 """
 from __future__ import annotations
 
-import atexit
 import ctypes
 import logging
 import logging.handlers
@@ -52,6 +65,7 @@ from dataclasses import dataclass
 from typing import Final, Literal
 
 from src.db.epoch import Epoch
+from src.observability.logs import NonBlockingHandler, SafeQueueListener, register_upstream, unregister_upstream
 from src.runtime.etcd import LEADER_KEY, EtcdClient, EtcdError, KeyValue
 from src.runtime.exits import ExitFn, exit_code, hard_exit
 
@@ -61,10 +75,16 @@ DeadlineReason = Literal["init_failed", "abdicate"]
 ETCD_ELECTION_WORST_S: Final = 2 * 2.5
 ENDPOINT_FAILOVER_S: Final = 2.0
 SUSPEND_GAP_S: Final = 5.0
-FENCE_BACKSTOP_S: Final = 2.0
-"""A fence whose exit has not happened this long after it was armed is forced by `os._exit` (12 s + 2 s < TTL 15 s)."""
 """A gap between two keeper iterations above this means the process did not run; a suspend only when the suspend
 clock confirms it (round 14)."""
+FENCE_BACKSTOP_S: Final = 2.0
+"""A fence whose exit has not happened this long after it was armed is forced by `os._exit` (12 s + 2 s < TTL 15 s)."""
+LOOP_STALL_EXIT_S: Final = 10.0
+"""Single PC only (`enable_loop_watchdog`): a leader whose event loop has not beaten for longer than this is
+hard-exited by the keeper (`watchdog`, exit code 79); the stand-in for systemd `WatchdogSec=3`, below the 12 s
+fence (operations.md §17)."""
+FENCE_WATCH_POLL_S: Final = 0.25
+"""The fence-deadline thread re-reads its clock at least this often (a Windows wait may not count a sleep)."""
 
 SuspendClock = Callable[[], tuple[float, float]]
 """Seconds on (a clock that keeps counting while the machine sleeps, a clock that stops while it sleeps)."""
@@ -107,11 +127,9 @@ def _exit_now(reason: str) -> None:
     os._exit(exit_code(reason))
 
 
-class _KeepRecordHandler(logging.handlers.QueueHandler):
-    """Enqueue the record itself (same process): the real handlers format it, the JSON formatter keeps `exc`."""
-
-    def prepare(self, record: logging.LogRecord) -> logging.LogRecord:
-        return record
+class _KeepRecordHandler(NonBlockingHandler):
+    """Enqueue the record itself (same process): the real handlers format it, the JSON formatter keeps `exc`; the
+    message, log context and process fields are taken on the keeper thread (`NonBlockingHandler.prepare`)."""
 
 
 class _ForwardToParents(logging.Handler):
@@ -127,53 +145,45 @@ class _ForwardToParents(logging.Handler):
             parent.callHandlers(record)
 
 
+KEEPER_LOGGERS: Final = (__name__, "src.runtime.etcd")
+"""The loggers called on the keeper thread: this module and its etcd client (`HttpEtcdClient._post` warns on every
+failed try). Both are queued, so neither can block the keeper on a stalled handler."""
 _LOG_QUEUE_LOCK = threading.Lock()
-_log_queue: tuple[logging.Handler, logging.handlers.QueueListener, queue.SimpleQueue[logging.LogRecord]] | None = None
-_DRAIN_AT_EXIT_S: Final = 1.0
+_log_queue: list[tuple[logging.Logger, logging.Handler, SafeQueueListener,
+                       queue.SimpleQueue[logging.LogRecord]]] = []
 
 
 def decouple_keeper_logging() -> None:
-    """Route this module's log records through an unbounded in-memory queue drained by a listener thread into the
-    handlers they would have reached (the root stderr handler with its URL-redacting filter and JSON formatter), so
-    a log call on the keeper thread never blocks on a stalled stderr pipe. Nothing is dropped (operations.md §17).
-    Idempotent, process-wide; `start()` calls it."""
-    global _log_queue
+    """Route the keeper thread's loggers (`KEEPER_LOGGERS`) through unbounded in-memory queues drained by listener
+    threads into the handlers they would have reached (the root handler: in the engine the process-wide
+    non-blocking queue of `src.observability.logs`, else the stderr handler with its URL-redacting filter and JSON
+    formatter), so a log call on the keeper thread never blocks on a stalled stderr pipe, even before or without
+    the root queue. Nothing is dropped (operations.md §17). Idempotent, process-wide; `start()` calls it."""
     with _LOG_QUEUE_LOCK:
-        if _log_queue is not None:
+        if _log_queue:
             return
-        q: queue.SimpleQueue[logging.LogRecord] = queue.SimpleQueue()
-        handler = _KeepRecordHandler(q)
-        listener = logging.handlers.QueueListener(q, _ForwardToParents(log), respect_handler_level=True)
-        listener.start()
-        log.addHandler(handler)
-        log.propagate = False
-        _log_queue = (handler, listener, q)
+        for name in KEEPER_LOGGERS:
+            logger = logging.getLogger(name)
+            q: queue.SimpleQueue[logging.LogRecord] = queue.SimpleQueue()
+            handler = _KeepRecordHandler(q)
+            listener = SafeQueueListener(q, _ForwardToParents(logger), respect_handler_level=True)
+            listener.start()
+            register_upstream(q, listener)          # drained before the root queue (exit, hard exit)
+            logger.addHandler(handler)
+            logger.propagate = False
+            _log_queue.append((logger, handler, listener, q))
 
 
 def restore_keeper_logging() -> None:
     """Undo `decouple_keeper_logging` (tests): direct propagation again, the queued records delivered first."""
-    global _log_queue
     with _LOG_QUEUE_LOCK:
-        if _log_queue is None:
-            return
-        handler, listener, _ = _log_queue
-        log.removeHandler(handler)
-        log.propagate = True
+        entries = list(_log_queue)
+        _log_queue.clear()
+    for logger, handler, listener, q in entries:
+        logger.removeHandler(handler)
+        logger.propagate = True
         listener.stop()
-        _log_queue = None
-
-
-def _drain_keeper_log_queue() -> None:
-    """At a normal interpreter exit: give the listener up to 1 s to deliver what is queued (never blocks longer)."""
-    current = _log_queue
-    if current is None:
-        return
-    deadline = time.monotonic() + _DRAIN_AT_EXIT_S
-    while not current[2].empty() and time.monotonic() < deadline:
-        time.sleep(0.01)
-
-
-atexit.register(_drain_keeper_log_queue)
+        unregister_upstream(q)
 
 
 @dataclass(frozen=True)
@@ -239,6 +249,12 @@ class LeaseKeeper:
         self._deadline: tuple[float, DeadlineReason] | None = None
         self._next_renew = 0.0
         self._fenced: str | None = None
+        self._cond = threading.Condition(self._lock)    # wakes the fence-deadline thread (ack, release, fence, stop)
+        self._watch_stop = False
+        self._watch_thread: threading.Thread | None = None
+        self._loop_stall_s: float | None = None          # single-PC loop watchdog; None = off (AWS: systemd)
+        self._loop_beat = 0.0                            # monotonic time of the last event-loop beat (or re-base)
+        self.loop_beat_rebases = 0
         self._stop = threading.Event()
         self._wake = threading.Event()
         self._thread: threading.Thread | None = None
@@ -303,6 +319,8 @@ class LeaseKeeper:
             self._held = _Held(grant.lease_id, epoch, send, float(min(grant.ttl_s, t.ttl_s)))
             self._next_renew = send + t.renew_interval_s
             self._deadline = None
+            self._loop_beat = max(self._loop_beat, send)  # the loop called campaign (to_thread): alive at `send`
+            self._cond.notify_all()
         self._wake.set()
         log.info("won leader lease %d, epoch %s", grant.lease_id, epoch.label)
         return epoch
@@ -311,6 +329,7 @@ class LeaseKeeper:
         """End of DRAINING: revoke the lease (the key goes with it) and clear the deadline."""
         with self._lock:
             held, self._held, self._deadline = self._held, None, None
+            self._cond.notify_all()                     # the fence-deadline thread stops waiting for this lease
         if held is not None:
             self._revoke_quietly(held.lease_id)
 
@@ -339,18 +358,65 @@ class LeaseKeeper:
         with self._lock:
             return self._deadline
 
+    # --- single-PC loop watchdog -------------------------------------------------------------------
+    def enable_loop_watchdog(self, stall_s: float = LOOP_STALL_EXIT_S) -> None:
+        """Single PC only (`XTNL_SINGLE_PC=1`, `build_engine`; never on AWS, where systemd `WatchdogSec=3` kills a
+        stalled loop): while this keeper holds the lease, an event loop silent (`note_loop_beat`) for more than
+        `stall_s` hard-exits the engine through the fence path (`watchdog: event loop stalled N s`, exit 79), so a
+        frozen loop with a live keeper cannot keep the lease (zombie leader). A keeper iteration gap above
+        `SUSPEND_GAP_S` (the whole process stalled or slept) re-bases the beat: that is not a loop death."""
+        if not 0.0 < stall_s < self.timings.fence_after_s:
+            raise ValueError("loop watchdog must fire before the fence (operations.md §3, §17)")
+        with self._lock:
+            self._loop_stall_s = stall_s
+            self._loop_beat = self._clock()
+
+    @property
+    def loop_watchdog_s(self) -> float | None:
+        return self._loop_stall_s
+
+    def note_loop_beat(self) -> None:
+        """The event loop's heartbeat (`LoopWatchdog`, every 1 s): no I/O, no lock, never blocks."""
+        self._loop_beat = self._clock()
+
+    def _rebase_loop_beat(self, now: float, gap_s: float) -> None:
+        if self._loop_stall_s is not None and gap_s > SUSPEND_GAP_S:
+            self._loop_beat = max(self._loop_beat, now)   # the whole process did not run: not a loop death
+            self.loop_beat_rebases += 1
+
+    def _loop_stalled_s(self, now: float) -> float | None:
+        limit = self._loop_stall_s
+        if limit is None:
+            return None
+        silent = now - self._loop_beat
+        return silent if silent > limit else None
+
     # --- the keeper iteration ----------------------------------------------------------------------
+    def _label(self, reason: str, gap_s: float, slept_s: float) -> tuple[str, bool]:
+        """The fence reason with its suspend / stall note, and whether it is a sleep fence."""
+        if slept_s > SUSPEND_GAP_S:
+            return f"{reason} (process suspended {slept_s:.0f} s)", True
+        if gap_s > SUSPEND_GAP_S:
+            return f"{reason} (process stalled {gap_s:.0f} s)", False
+        return reason, False
+
+    def _claim_locked(self, reason: str) -> bool:
+        """Under `self._lock`: take the fence (once per keeper)."""
+        if self._fenced is not None:
+            return False
+        self._fenced = reason
+        self._cond.notify_all()
+        return True
+
     def _fence(self, reason: str) -> None:
         slept = self._slept_s
-        suspended = slept > SUSPEND_GAP_S
-        if suspended:
-            reason = f"{reason} (process suspended {slept:.0f} s)"
-        elif self._gap_s > SUSPEND_GAP_S:
-            reason = f"{reason} (process stalled {self._gap_s:.0f} s)"
+        reason, suspended = self._label(reason, self._gap_s, slept)
         with self._lock:
-            if self._fenced is not None:
+            if not self._claim_locked(reason):
                 return
-            self._fenced = reason
+        self._finish_fence(reason, suspended, slept)
+
+    def _finish_fence(self, reason: str, suspended: bool, slept: float) -> None:
         if self._backstop is not None:
             # armed before any I/O: the hook's file write and every log call below can block (stalled stderr pipe)
             timer = threading.Timer(self._backstop_after_s, self._backstop, (reason,))
@@ -367,30 +433,40 @@ class LeaseKeeper:
                     log.exception("sleep fence not recorded")
         self._fence_fn(reason)                  # production: hard_exit logs the reason after arming its own exit
 
-    def _note_iteration(self, now: float) -> None:
+    def _read_suspend(self) -> tuple[float, float] | None:
+        if self._suspend_clock is None:
+            return None
+        try:
+            return self._suspend_clock()
+        except Exception:
+            return None
+
+    def _note_iteration(self, now: float, *, within_tick: bool = False) -> float:
         """The gap since the previous iteration (monotonic and wall: the process did not run) and the part of it
-        the machine slept (the suspend clock's sleeping minus its non-sleeping gap; 0 without a readable clock)."""
+        the machine slept (the suspend clock's sleeping minus its non-sleeping gap; 0 without a readable clock).
+        `within_tick` (after the keepalive returned, chaos F4): the window of the keepalive call is added to the
+        same iteration (the larger gap, the slept parts summed), so a freeze during the call is labelled too.
+        Returns this window's own gap."""
         wall = self._wall()
         last, self._last_iter = self._last_iter, (now, wall)
-        self._gap_s = 0.0 if last is None else max(now - last[0], wall - last[1], 0.0)
-        reading: tuple[float, float] | None = None
-        if self._suspend_clock is not None:
-            try:
-                reading = self._suspend_clock()
-            except Exception:
-                reading = None
+        gap = 0.0 if last is None else max(now - last[0], wall - last[1], 0.0)
+        reading = self._read_suspend()
         before, self._last_suspend = self._last_suspend, reading
-        if before is None or reading is None:
-            self._slept_s = 0.0
+        slept = 0.0 if before is None or reading is None else max(
+            (reading[0] - before[0]) - (reading[1] - before[1]), 0.0)
+        if within_tick:
+            self._gap_s = max(self._gap_s, gap)
+            self._slept_s += slept
         else:
-            self._slept_s = max((reading[0] - before[0]) - (reading[1] - before[1]), 0.0)
+            self._gap_s, self._slept_s = gap, slept
+        return gap
 
     def tick(self) -> None:
         """One iteration: deadlines, fence, renewal."""
         if self._fenced is not None:
             return
         now = self._clock()
-        self._note_iteration(now)
+        self._rebase_loop_beat(now, self._note_iteration(now))
         with self._lock:
             held, deadline = self._held, self._deadline
         if deadline is not None and now >= deadline[0]:
@@ -404,6 +480,10 @@ class LeaseKeeper:
         if now - held.last_ack_send >= t.fence_after_s:
             self._fence(f"fence: lease not renewed for {now - held.last_ack_send:.1f} s")
             return
+        stalled = self._loop_stalled_s(now)
+        if stalled is not None:
+            self._fence(f"watchdog: event loop stalled {stalled:.0f} s")
+            return
         if now < self._next_renew:
             return
         budget = held.last_ack_send + t.fence_after_s - now
@@ -414,6 +494,11 @@ class LeaseKeeper:
             log.warning("lease keepalive failed: %r; retrying at once", exc)
             self._next_renew = self._clock() + t.retry_pause_s
             ttl = None
+        # the clocks again (chaos F4): a freeze or a sleep during the call is named by the fence that follows
+        now2 = self._clock()
+        self._rebase_loop_beat(now2, self._note_iteration(now2, within_tick=True))
+        if self._fenced is not None:
+            return                            # the fence-deadline thread fenced while the call hung
         if ttl is not None:
             if ttl <= 0:
                 with self._lock:
@@ -426,12 +511,12 @@ class LeaseKeeper:
                 self._fence("fence: etcd reports the lease expired")
                 return
             with self._lock:
-                if self._held is held:
+                if self._held is held and self._fenced is None:   # a late ack never revives a fenced lease
                     held.last_ack_send = send
                     held.granted_ttl = float(min(ttl, t.ttl_s))
+                    self._cond.notify_all()                         # re-arm the fence deadline
             self._next_renew = send + t.renew_interval_s
-            self.renew_latencies = (self.renew_latencies + [self._clock() - send])[-300:]
-        now2 = self._clock()
+            self.renew_latencies = (self.renew_latencies + [now2 - send])[-300:]
         with self._lock:
             released = self._held is not held
         if released:
@@ -450,6 +535,74 @@ class LeaseKeeper:
             cands.append(deadline[0] - now)
         return max(0.005, min(cands))
 
+    # --- fence deadline (independent of the keeper's own calls) ------------------------------------
+    def check_fence_deadline(self, armed_reading: tuple[float, float] | None = None,
+                             stall_hint_s: float | None = None) -> bool:
+        """Fence now if the held lease's last acknowledged keepalive is `fence_after_s` old: under the lock, the
+        same held object, no newer ack, not fenced yet (then the ordinary, idempotent fence path). The stall note is
+        the largest of this check's own lateness past the deadline, `stall_hint_s` (the deadline thread's largest
+        gap between two of its own passes since arming: the whole process did not run) and the keeper's last
+        iteration gap; without the hint, the lateness alone. The sleep note is the suspend clock since
+        `armed_reading`. True when this call fenced. Called by the fence-deadline thread; tests call it directly."""
+        with self._lock:
+            h = self._held
+            if h is None or self._fenced is not None:
+                return False
+            now = self._clock()
+            due = h.last_ack_send + self.timings.fence_after_s
+            if now < due:
+                return False
+            reading = self._read_suspend()
+            slept = 0.0 if armed_reading is None or reading is None else max(
+                (reading[0] - armed_reading[0]) - (reading[1] - armed_reading[1]), 0.0)
+            gap = now - due if stall_hint_s is None else max(now - due, stall_hint_s, self._gap_s)
+            reason, suspended = self._label(f"fence: lease not renewed for {now - h.last_ack_send:.1f} s",
+                                            gap, slept)
+            if not self._claim_locked(reason):
+                return False
+        self._finish_fence(reason, suspended, slept)
+        return True
+
+    def _watch_fence(self) -> None:
+        """The fence-deadline thread (chaos F4): wakes at `last_ack_send + fence_after_s` (re-armed by every
+        acknowledged keepalive, at most `FENCE_WATCH_POLL_S` between clock reads) and fences even while the keeper
+        thread hangs in an etcd call or a log write. Every wait is bounded by `FENCE_WATCH_POLL_S`, so a longer
+        gap between two of its passes (monotonic or wall) means the whole process did not run: the largest such gap
+        since arming is the fence's stall hint (`process stalled N s`, even when this thread wins the race on thaw)."""
+        armed: tuple[_Held, float] | None = None
+        reading: tuple[float, float] | None = None
+        prev: tuple[float, float] | None = None          # this thread's previous pass (monotonic, wall)
+        stall_hint = 0.0
+        while True:
+            with self._lock:
+                if self._watch_stop or self._fenced is not None:
+                    return
+                mono, wall = self._clock(), self._wall()
+                wake_gap = 0.0 if prev is None else max(mono - prev[0], wall - prev[1], 0.0)
+                prev_mono = None if prev is None else prev[0]
+                prev = (mono, wall)
+                h = self._held
+                if h is None:
+                    armed, stall_hint = None, 0.0
+                    self._cond.wait(FENCE_WATCH_POLL_S)
+                    continue
+                if armed is None or armed[0] is not h or armed[1] != h.last_ack_send:
+                    armed, reading = (h, h.last_ack_send), self._read_suspend()
+                    # a gap that began after the new ack's send time belongs to the new arming
+                    stall_hint = wake_gap if prev_mono is not None and prev_mono >= h.last_ack_send else 0.0
+                else:
+                    stall_hint = max(stall_hint, wake_gap)
+                left = h.last_ack_send + self.timings.fence_after_s - mono
+                if left > 0:
+                    self._cond.wait(min(left, FENCE_WATCH_POLL_S))
+                    continue
+            try:
+                if self.check_fence_deadline(reading, stall_hint):
+                    return
+            except Exception:       # never let the deadline thread die silently; the keeper still fences
+                log.exception("lease fence deadline check failed")
+                return
+
     # --- thread ------------------------------------------------------------------------------------
     def _run(self) -> None:
         while not self._stop.is_set() and self._fenced is None:
@@ -466,12 +619,19 @@ class LeaseKeeper:
         decouple_keeper_logging()
         self._thread = threading.Thread(target=self._run, name="lease-keeper", daemon=True)
         self._thread.start()
+        self._watch_thread = threading.Thread(target=self._watch_fence, name="lease-fence-deadline", daemon=True)
+        self._watch_thread.start()
 
     def stop(self) -> None:
         self._stop.set()
         self._wake.set()
+        with self._lock:
+            self._watch_stop = True
+            self._cond.notify_all()
         if self._thread is not None:
             self._thread.join(timeout=2.0)
+        if self._watch_thread is not None:
+            self._watch_thread.join(timeout=1.0)
 
     def is_alive(self) -> bool:
         return self._thread is not None and self._thread.is_alive()

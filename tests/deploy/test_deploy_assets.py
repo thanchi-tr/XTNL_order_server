@@ -463,7 +463,7 @@ RUNBOOK_FILES = ("install-node.md", "failover-and-switchover.md", "safe-hold.md"
                  "ruleset-change.md", "partition-archive.md", "off-node-alerts.md", "broker-maintenance.md",
                  "downtime-catchup.md", "pinescript-export.md", "single-pc-autostart.md", "order-server-api.md",
                  "marketdata.md", "arm.md", "live-view.md", "home-backup-restore.md",
-                 "deadman-receiver-home.md")
+                 "deadman-receiver-home.md", "chaos-rig.md")
 
 
 def test_runbook_files_lists_every_runbook_on_disk() -> None:

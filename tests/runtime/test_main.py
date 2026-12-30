@@ -50,6 +50,21 @@ def test_engine_without_storage_config_refuses_to_start(monkeypatch: pytest.Monk
     assert entry.main([]) == entry.EX_CONFIG
 
 
+def test_main_in_the_test_process_leaves_no_process_log_queue(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Review F4: `main` asks `configure_logging` for the process-wide log queue on the real root; inside pytest it
+    stayed installed and a later `install_nonblocking` failed ("already installed") depending on the test order.
+    tests/conftest.py makes that implicit install a no-op, so nothing is left behind."""
+    import logging
+
+    from src.observability import logs as L
+    for k, v in GOOD_ENV.items():
+        monkeypatch.setenv(k, v)
+    monkeypatch.delenv("ORDER_SERVER_DSN")
+    assert entry.main([]) == entry.EX_CONFIG
+    assert not L.nonblocking_installed()
+    assert not any(isinstance(h, L.NonBlockingHandler) for h in logging.getLogger().handlers)
+
+
 def test_event_loop_factory() -> None:
     kind, factory = entry.event_loop_factory()
     if sys.platform == "win32":

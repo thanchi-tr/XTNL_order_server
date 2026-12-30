@@ -34,7 +34,9 @@
       env file and restart the engine.
 
   Afterwards: set XTNL_MD_ENABLED=1 in deploy\env\local.env and restart the engine task (stop-xtnl.ps1, then
-  Start-ScheduledTask -TaskName 'XTNL engine'); start-xtnl.ps1 then starts redis-md (compose profile md).
+  the start command, which removes stop-xtnl.ps1's stop marker first:
+  Remove-Item -LiteralPath var\logs\start-xtnl.stopped -ErrorAction SilentlyContinue; Start-ScheduledTask -TaskName 'XTNL engine');
+  start-xtnl.ps1 then starts redis-md (compose profile md).
 
 .EXAMPLE
   powershell -NoProfile -ExecutionPolicy Bypass -File deploy\local\new-md-credentials.ps1
@@ -187,6 +189,6 @@ if ($RotateKey) {
 Write-Host ''
 Write-Host 'Then set XTNL_MD_ENABLED=1 in deploy\env\local.env and restart the engine task, which starts redis-md:'
 Write-Host '  powershell -NoProfile -ExecutionPolicy Bypass -File deploy\local\stop-xtnl.ps1'
-Write-Host "  Start-ScheduledTask -TaskName 'XTNL engine'"
+Write-Host ("  Remove-Item -LiteralPath '{0}' -ErrorAction SilentlyContinue; Start-ScheduledTask -TaskName 'XTNL engine'" -f ((Join-Path $Root 'var\logs\start-xtnl.stopped') -replace "'", "''"))
 Write-Host 'After -Rotate with redis-md already running, also restart it so it reads the new ACL file:'
 Write-Host '  docker compose -f deploy\local\docker-compose.local.yml --profile md restart redis-md'

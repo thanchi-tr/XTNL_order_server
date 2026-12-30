@@ -4,6 +4,7 @@ the dashboard's Redis client certificate, which no London exporter can see) page
 No network: fake transports, a scripted secret, certificates made with openssl."""
 from __future__ import annotations
 
+import time
 from pathlib import Path
 
 from src.deadman_receiver.__main__ import channels_source
@@ -68,6 +69,7 @@ async def test_k10_pending_retries_move_to_the_rebuilt_transport() -> None:
 
 async def test_k5_watched_certificates_page_from_melbourne(tmp_path: Path) -> None:
     clock = Clock()
+    clock.ms = int(time.time() * 1000)   # make_cert dates certificates by the real clock (the fixed T0 is a time bomb)
     good, _ = make_cert(tmp_path, "good", days=400)
     soon, _ = make_cert(tmp_path, "soon", days=5)
     env = {**ENV, "XTNL_RECEIVER_CERTS": f"dashboard-redis-client={soon},ok={good},gone={tmp_path / 'gone.crt'}"}
@@ -84,6 +86,7 @@ async def test_k5_watched_certificates_page_from_melbourne(tmp_path: Path) -> No
 
 async def test_k5_own_certificate_is_always_watched_and_reloaded(tmp_path: Path) -> None:
     clock = Clock()
+    clock.ms = int(time.time() * 1000)   # make_cert dates certificates by the real clock (the fixed T0 is a time bomb)
     crt, key = make_cert(tmp_path, "tls", days=5)
     env = {**ENV, "XTNL_RECEIVER_LISTEN": "127.0.0.1:8443", "XTNL_RECEIVER_TLS_CERT": str(crt),
            "XTNL_RECEIVER_TLS_KEY": str(key)}

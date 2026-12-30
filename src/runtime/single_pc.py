@@ -12,7 +12,12 @@ held reason in the detail), then the etcd mirror. The node then campaigns normal
 
 * Cool-down: `XTNL_SINGLE_PC_RESUME_FIRST_S` (300) for the first auto-resume, doubling for each further one within
   `XTNL_SINGLE_PC_RESUME_WINDOW_S` (86400) before the hold was set, capped at `XTNL_SINGLE_PC_RESUME_MAX_S` (3600):
-  5, 10, 20, 40, 60, 60 min. The cool-down clock restarts whenever a hard check fails.
+  5, 10, 20, 40, 60, 60 min. The cool-down clock restarts when a hard check has kept failing for
+  `HARD_CHECK_PERSIST_MS` (30 s, the persistence §4 asks of a hard-check failure before abdication: "≥ 2 probes over
+  ≥ 30 s, longer than a Patroni switchover or a Redis restart"); a shorter failure only pauses the resume (it never
+  resumes while a check fails) and the cool-down goes on once the checks pass again. Chaos round 1 (2026-12-31,
+  owner request: self-recoverable): on the busy single PC the probes blip every few minutes, so restarting on any
+  failed probe kept the live engine held for about 20 h on 2026-12-18.
 * Budget: once `XTNL_SINGLE_PC_RESUME_LIMIT` (6) auto-resumes happened within the window before the hold, it is not
   auto-resumed: a genuine restart loop needs a human. It pages critical once and stays held. The count is read
   from `operator_audit` (durable across restarts) and anchored at the hold's `safe_hold_since`, so the decision for
@@ -235,6 +240,10 @@ class SinglePcPage:
     body: str
 
 
+#: How long a hard check must keep failing before it restarts the auto-resume cool-down (operations.md §4: a
+#: hard-check failure counts once it persists for >= 2 probes over >= 30 s).
+HARD_CHECK_PERSIST_MS: Final = 30_000
+
 @dataclass
 class SafeHoldAutoResume:
     """Pure decision + the store call; the NodeController calls `step` once per SAFE_HOLD step."""
@@ -248,6 +257,7 @@ class SafeHoldAutoResume:
     _next_try_ms: int = field(default=0, init=False)
     _exhausted: bool = field(default=False, init=False)
     _checks_failing: bool = field(default=False, init=False)
+    _failing_since: int | None = field(default=None, init=False)
 
     def reset(self) -> None:
         self._key = None
@@ -256,6 +266,7 @@ class SafeHoldAutoResume:
         self._next_try_ms = 0
         self._exhausted = False
         self._checks_failing = False
+        self._failing_since = None
 
     @property
     def exhausted(self) -> bool:
@@ -297,12 +308,18 @@ class SafeHoldAutoResume:
                 return SinglePcPage("exhausted", "critical", EXHAUSTED_TITLE, body)
         failed = own.failed_hard_checks(now_ms, as_leader=False)
         if failed:
-            if not self._checks_failing:
-                log.warning("SAFE_HOLD auto-resume waits: hard checks failing (%s); the cool-down starts when "
-                            "they pass", ", ".join(failed))
-            self._checks_failing = True
-            self._cooldown_from = None
-            return None
+            if self._failing_since is None:
+                self._failing_since = now_ms
+            if now_ms - self._failing_since >= HARD_CHECK_PERSIST_MS:
+                # a persistent failure (§4: >= 2 probes over >= 30 s) restarts the cool-down
+                if not self._checks_failing:
+                    log.warning("SAFE_HOLD auto-resume waits: hard checks failing for %d s (%s); the cool-down "
+                                "starts again when they pass", (now_ms - self._failing_since) // 1000,
+                                ", ".join(failed))
+                self._checks_failing = True
+                self._cooldown_from = None
+            return None          # never resume while a hard check fails; a short failure only pauses the count
+        self._failing_since = None
         self._checks_failing = False
         cooldown_s = s.cooldown_s(self._prior)
         if self._cooldown_from is None:

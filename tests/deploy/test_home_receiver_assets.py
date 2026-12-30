@@ -192,7 +192,8 @@ def test_home_runbook_shape_and_content() -> None:
     assert any(h.startswith("rollback") for h in headings)
     for needle in ("Ubuntu 24.04", "Debian 13", "Python 3.12", "chrony", "MagicDNS", "HTTPS certificates",
                    "neutral", "Certificate Transparency", "tailscale serve", "127.0.0.1:8443", "Tailscale SSH",
-                   "Pushover", "SMTP", "XTNL_RECEIVER_TOKEN_NEXT", "stop-xtnl.ps1", "Start-ScheduledTask 'XTNL engine'",
+                   "Pushover", "SMTP", "XTNL_RECEIVER_TOKEN_NEXT", "stop-xtnl.ps1",
+                   "Start-ScheduledTask -TaskName 'XTNL engine'",
                    "systemd-analyze verify", HOME_UNIT, HEALTHZ_UNIT, "xtnl-deadman-healthz.timer",
                    "deadman-healthz.env", "check B", "/fail", "XTNL_HEARTBEAT_COPY_URL", "XTNL_DEADMAN_URL",
                    "two_engines", "node_changed", "Unverified"):
@@ -201,7 +202,7 @@ def test_home_runbook_shape_and_content() -> None:
     rot = text[text.index("## Token rotation"):]
     rot = rot[rot.index("\n1. "):rot.index("\n## ", 4)]                       # the numbered steps
     order = [rot.index(s) for s in ("XTNL_RECEIVER_TOKEN_NEXT", "XTNL_DEADMAN_TOKEN", "stop-xtnl.ps1",
-                                    "Start-ScheduledTask 'XTNL engine'", "Promote")]
+                                    "Start-ScheduledTask -TaskName 'XTNL engine'", "Promote")]
     assert order == sorted(order)
     assert rot.count("systemctl restart xtnl-deadman-receiver") >= 2
     assert "AUD" not in text and not re.search(r"\$\s?\d", text)

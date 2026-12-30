@@ -12,7 +12,8 @@ just waits. Steps, in order, each retried (the gate stays closed throughout):
   6 READY           write redis:boot_id LAST and release the lock (one script); for an in-place run, request
                     fetch_account_snapshot() from each STREAMING adapter.
 Retries are bounded by the LEADER_INIT deadline (operations.md §4, 120 s) when one is given; in place, a
-step failing for 60 s pages (and keeps retrying).
+step failing for 60 s pages (and keeps retrying). A failed price-barrier poll counts the adapters as still
+missing (the wait stays bounded), and a transient boot_lock error is retried within the deadline.
 """
 from __future__ import annotations
 
@@ -227,7 +228,13 @@ class RedisBootstrap:
         if deadline_ms is not None:
             limit = min(limit, deadline_ms)
         while True:
-            missing = [a for a in adapters if not await self._redis.exists(K.conn_key(a, "prices"))]
+            try:
+                missing = [a for a in adapters if not await self._redis.exists(K.conn_key(a, "prices"))]
+            except Exception as exc:      # not BaseException: cancellation still propagates
+                # One failed poll must not abort SM8 (§2: each step retries; the gate stays closed):
+                # count every adapter as still missing and keep polling within the same bound.
+                log.warning("SM8 price-barrier poll failed: %s", type(exc).__name__)
+                missing = list(adapters)
             if not missing:
                 return
             if self._clock_ms() >= limit:
@@ -268,10 +275,31 @@ class RedisBootstrap:
 
     # ---- lock & retry machinery --------------------------------------------------------------------
     async def _acquire(self, deadline_ms: int | None) -> bool:
+        """SET NX the boot lock. With a deadline (LEADER_INIT), a transient Redis error is retried until the
+        deadline (then BootstrapDeadline); in place it propagates and run() waits for the next signal. A lock
+        already holding our own owner token (a SET NX whose reply was lost) counts as acquired once its TTL
+        is refreshed: retries may have used most of it, and it must not expire before _renew_loop's first
+        renew. If the refresh finds the lock gone (it expired meanwhile), SET NX is tried again."""
         while True:
-            if await try_lock(self._redis, self.owner, self._ttl_ms):
-                return True
-            holder = await self._redis.get(K.BOOT_LOCK)
+            try:
+                if await try_lock(self._redis, self.owner, self._ttl_ms):
+                    return True
+                holder = await self._redis.get(K.BOOT_LOCK)
+                if holder is not None and (holder.decode() if isinstance(holder, bytes) else holder) == self.owner:
+                    if await renew_lock(self._redis, self.owner, self._ttl_ms):
+                        log.info("SM8: boot_lock already held by this owner (lost SET NX reply); TTL refreshed, "
+                                 "acquired")
+                        return True
+                    log.info("SM8: own boot_lock expired before its TTL refresh; trying SET NX again")
+                    continue
+            except Exception as exc:      # not BaseException: cancellation still propagates
+                if deadline_ms is None:
+                    raise
+                log.warning("SM8 boot_lock attempt failed: %s", type(exc).__name__)
+                if self._clock_ms() >= deadline_ms:
+                    raise BootstrapDeadline("boot_lock not acquired before the LEADER_INIT deadline") from exc
+                await asyncio.sleep(self._lock_wait_s)
+                continue
             if deadline_ms is None:
                 log.info("SM8: boot_lock held by %r; waiting", holder)
                 return False

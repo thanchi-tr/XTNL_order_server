@@ -5,7 +5,9 @@
 
 .DESCRIPTION
   * Scheduled task 'XTNL engine': state, last run time and result, next run time.
-  * start-xtnl.ps1: the PID in var\logs\start-xtnl.pid, if alive.
+  * start-xtnl.ps1: the PID in var\logs\start-xtnl.pid, if alive; "stop marker: held since <T> (start with:
+    <command>)" while var\logs\start-xtnl.stopped (stop-xtnl.ps1) exists, and "configuration refused: <reason>"
+    while var\logs\start-xtnl.refused (start-xtnl.ps1, exit 78) exists (the reason names variables, never a value).
   * Containers of compose project xtnl-local (deploy\local\docker-compose.local.yml).
   * The last -Lines lines of the newest var\logs\xtnl-*.log. Lines naming a credential variable are hidden and
     any password in a URL is masked (the engine already redacts; this is a second guard).
@@ -49,6 +51,12 @@ $TaskName = 'XTNL engine'
 $ComposeFile = Join-Path $Root 'deploy\local\docker-compose.local.yml'
 $LogDir = Join-Path $Root 'var\logs'
 $PidFile = Join-Path $LogDir 'start-xtnl.pid'
+# start-xtnl.ps1's two markers: the stop hold (stop-xtnl.ps1 writes it; line 1 the stop time) and the configuration
+# refusal (exit 78; line 1 the ALERT time, line 2 the reason, which names variables only).
+$StopMarker = Join-Path $LogDir 'start-xtnl.stopped'
+$RefusedMarker = Join-Path $LogDir 'start-xtnl.refused'
+$StartCommand = "Remove-Item -LiteralPath '{0}' -ErrorAction SilentlyContinue; Start-ScheduledTask -TaskName '{1}'" -f `
+    ($StopMarker -replace "'", "''"), $TaskName
 $Py = Join-Path $Root '.venv\Scripts\python.exe'
 $Hide = '(?i)(STONE_X_(USERNAME|PASS|APP_KEY)|password|passwd|app_?key|secret|token|username|access_key|push_user|config_dsn|hmac_key(?!_(prev_)?id)|md_redis_)'
 $MdAclFile = Join-Path $env:LOCALAPPDATA 'XTNL\redis-md\users.acl'
@@ -61,6 +69,21 @@ $ClockProbe = "import asyncio, sys; from src.runtime.probes import clock_reader;
               "'%+.1f' % (s * 1000.0), CHRONY_HARD_MS)); sys.exit(0 if a is not None and a <= CHRONY_HARD_MS else 1)"
 
 function Show-Title([string]$Text) { Write-Host ''; Write-Host "== $Text" }
+# A marker of start-xtnl.ps1: @{ At; Lines } (At from line 1, else the file time), or $null when there is none.
+function Read-Marker([string]$Path) {
+    if (-not (Test-Path -LiteralPath $Path)) { return $null }
+    $lines = @()
+    try { $lines = @(Get-Content -LiteralPath $Path -ErrorAction Stop) } catch { $lines = @() }
+    $at = $null
+    $parsed = [DateTimeOffset]::MinValue
+    if ($lines.Count -gt 0 -and [DateTimeOffset]::TryParse(([string]$lines[0]).Trim(),
+            [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::None, [ref]$parsed)) {
+        $at = $parsed.LocalDateTime
+    }
+    if ($null -eq $at) { try { $at = (Get-Item -LiteralPath $Path -ErrorAction Stop).LastWriteTime } catch { $at = $null } }
+    $when = if ($null -eq $at) { '?' } else { $at.ToString('yyyy-MM-dd HH:mm:ss') }
+    return @{ At = $when; Lines = $lines }
+}
 function Format-LogLine([string]$Text) {
     if ($Text -match $Hide) { return '[line hidden: names a credential]' }
     return ($Text -replace '://([^:/@\s]+):[^@\s]+@', '://$1:***@')
@@ -89,6 +112,17 @@ if (Test-Path -LiteralPath $PidFile) {
     }
 }
 if (-not $alive) { Write-Host 'not running' }
+$stop = Read-Marker $StopMarker
+if ($null -ne $stop) { Write-Host ("stop marker: held since {0} (start with: {1})" -f $stop.At, $StartCommand) }
+$refused = Read-Marker $RefusedMarker
+if ($null -ne $refused) {
+    $reason = ''
+    if ($refused.Lines.Count -gt 1) { $reason = ([string]$refused.Lines[1]).Trim() }
+    if ($reason -eq '') { $reason = 'configuration refused' }
+    # Names only: the reason names variables; a URL password or a NAME=value is masked as a second guard.
+    $reason = ($reason -replace '://([^:/@\s]+):[^@\s]+@', '://$1:***@') -replace '(\w)=\S+', '$1=***'
+    Write-Host ("configuration refused: {0} (last ALERT {1}; each start checks again, see the [start-xtnl] lines)" -f $reason, $refused.At)
+}
 
 Show-Title 'containers (xtnl-local, redis-md included)'
 $haveDocker = [bool](Get-Command docker -ErrorAction SilentlyContinue)

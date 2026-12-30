@@ -28,7 +28,9 @@
   Existing credentials are kept unless -Rotate is given (then both are replaced; -CertOnly limits it to the
   certificate). -CopySecret copies XTNL_API_SECRET to the clipboard so it can be pasted into Vercel's
   ORDER_SERVER_API_SECRET; clear the clipboard afterwards. After creating or rotating, restart the engine task
-  (stop-xtnl.ps1, then Start-ScheduledTask -TaskName 'XTNL engine') so the API picks them up, and update Vercel.
+  (stop-xtnl.ps1, then the start command, which removes stop-xtnl.ps1's stop marker first:
+  Remove-Item -LiteralPath var\logs\start-xtnl.stopped -ErrorAction SilentlyContinue; Start-ScheduledTask -TaskName 'XTNL engine')
+  so the API picks them up, and update Vercel.
 
 .EXAMPLE
   powershell -NoProfile -ExecutionPolicy Bypass -File deploy\local\new-api-credentials.ps1 -Hosts 203.0.113.10
@@ -263,5 +265,5 @@ Write-Host  '  ORDER_SERVER_API_SECRET      = (never printed: run this script wi
 Write-Host ''
 Write-Host 'Then restart the engine task so the API starts with these credentials:'
 Write-Host '  powershell -NoProfile -ExecutionPolicy Bypass -File deploy\local\stop-xtnl.ps1'
-Write-Host "  Start-ScheduledTask -TaskName 'XTNL engine'"
+Write-Host ("  Remove-Item -LiteralPath '{0}' -ErrorAction SilentlyContinue; Start-ScheduledTask -TaskName 'XTNL engine'" -f ((Join-Path $Root 'var\logs\start-xtnl.stopped') -replace "'", "''"))
 Write-Host 'Firewall, router and DNS steps (you run them yourself): docs\runbooks\order-server-api.md'
